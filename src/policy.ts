@@ -146,9 +146,7 @@ export function partitionPolicyPaths(paths: ReadonlyArray<string>): {
  * Default tracked patterns (Unit 2 commit 4 + KTD-L).
  *
  * Cross-language safe — pattern set must not produce false positives on
- * Node, Rust, Django, or other-ecosystem path samples. The plan.md pattern
- * below is a file named `plan.md` at any depth, never `myplan.md`; the
- * near-miss vectors in `policy_strict_enforcement.test.ts` pin that.
+ * Node, Rust, Django, or other-ecosystem path samples.
  */
 export const DEFAULT_TRACKED_PATTERNS: ReadonlyArray<string> = [
   // Repo-root coordination files
@@ -1061,8 +1059,8 @@ function byCodePoint(left: string, right: string): number {
 
 /**
  * Whether `path` matches a policy pattern: one with `**` by its tokens (a
- * segment-leading `**` followed by `/` and more pattern zero or more whole
- * directories, any other `**` any run of characters, `*` zero-or-more chars
+ * segment-leading `**` followed by `/` and more pattern matches zero or more
+ * whole directories, any other `**` any run of characters, `*` zero-or-more chars
  * within a segment, `?` one non-slash char), one without as fnmatch matches
  * it (`fnmatchMatcher`).
  */
