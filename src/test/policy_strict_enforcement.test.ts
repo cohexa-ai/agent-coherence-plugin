@@ -268,6 +268,12 @@ test("the overlap search takes the Python coordinator's steps, entry for entry",
       ["*.md", true, 10], ["C?AUDE.md", true, 10], ["[C]LAUDE.md", true, 10], ["**", true, 27], ["*/CLAUDE.md", false, 10],
     ]],
     [{ strict: ["**"] }, [["notes/**", true, 1121], ["docs/**", true, 916], ["*.md", true, 675], ["plan.md", true, 580]]],
+    // A segment-leading **/ spans whole directories, in the entry and in the strict pattern.
+    [{ strict: ["**/plan.md"] }, [
+      ["**/myplan.md", false, 720], ["*plan.md", true, 2927], ["my*", true, 1028], ["**/my*", false, 450],
+      ["docs/**/plan.md", true, 1870],
+    ]],
+    [{ tracked: ["docs/**/*.md"], strict: ["docs/**/plan.md"] }, [["docs/myplan.md", false, 598], ["docs/*plan.md", true, 2696]]],
     // A literal strict path costs one step per code point, not per UTF-16 unit.
     [{ tracked: ["notes/**"], strict: ["notes/\u{1F600}.md"] }, [["*.md", true, 11], ["notes/?.md", true, 11]]],
     // The search reads a pattern without ** per code point.
