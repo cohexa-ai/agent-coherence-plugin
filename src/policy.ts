@@ -19,9 +19,12 @@
  * Unit 3 / Unit 6); this module is read-only at the registry layer for now.
  *
  * Glob semantics are the Python coordinator's two grammars. A pattern
- * containing `**` (`globTokens`): `**` matches zero-or-more segments (a `/`
- * after it is swallowed), `*` matches within a path segment, `?` matches a
- * single non-slash char, and every other character, `[` included, is literal.
+ * containing `**` (`globTokens`): a `**` that starts a segment and is
+ * followed by `/` and more pattern matches zero or more whole directories, so
+ * the default plan.md pattern never matches `myplan.md`; any other `**`
+ * matches any run of characters (a `/` after it is swallowed), `*` matches
+ * within a path segment, `?` matches a single non-slash char, and every other
+ * character, `[` included, is literal.
  * A pattern without `**` is matched as `fnmatch.fnmatchcase` matches it
  * (`fnmatchMatcher`, #209): `*` and `?` cross `/`, and `[...]` is a character
  * class. KTD-B.3 C5 prefix contract applies to the parity scenarios that cover
@@ -143,8 +146,7 @@ export function partitionPolicyPaths(paths: ReadonlyArray<string>): {
  * Default tracked patterns (Unit 2 commit 4 + KTD-L).
  *
  * Cross-language safe — pattern set must not produce false positives on
- * Node, Rust, Django, or other-ecosystem path samples. Unit 8 lands the
- * 1000-path benchmark that locks the false-positive rate.
+ * Node, Rust, Django, or other-ecosystem path samples.
  */
 export const DEFAULT_TRACKED_PATTERNS: ReadonlyArray<string> = [
   // Repo-root coordination files
@@ -1056,9 +1058,11 @@ function byCodePoint(left: string, right: string): number {
 }
 
 /**
- * Whether `path` matches a policy pattern: one with `**` by its tokens (`**`
- * zero-or-more path segments, `*` zero-or-more chars within a segment, `?`
- * one non-slash char), one without as fnmatch matches it (`fnmatchMatcher`).
+ * Whether `path` matches a policy pattern: one with `**` by its tokens (a
+ * segment-leading `**` followed by `/` and more pattern matches zero or more
+ * whole directories, any other `**` any run of characters, `*` zero-or-more chars
+ * within a segment, `?` one non-slash char), one without as fnmatch matches
+ * it (`fnmatchMatcher`).
  */
 // Per-process cache of compiled glob patterns. Hot path: every hook on
 // every tracked-artifact lookup compiles `**` once per session otherwise.
@@ -1105,6 +1109,8 @@ function tokenRegex(token: Token): string {
   switch (token.kind) {
     case "any_run":
       return ".*";
+    case "dir_run":
+      return "(?:.*/)?";
     case "seg_run":
       return "[^/]*";
     case "seg_one":
@@ -1122,9 +1128,11 @@ function tokenRegex(token: Token): string {
 // ----------------------------------------------------------------------
 // Glob tokens and their automaton
 //
-// A pattern containing `**` is parsed once, into tokens: `**` is any run (a
-// following `/` swallowed), `*` a run without `/`, `?` one character but `/`,
-// and every other character a literal, `[` included. Its regex (`globRegex`),
+// A pattern containing `**` is parsed once, into tokens: a `**/` that starts a
+// segment and has more pattern after it is a directory run (zero or more
+// whole directories), any other `**` is any run (a following `/` swallowed),
+// `*` a run without `/`, `?` one character but `/`, and every other character
+// a literal, `[` included. Its regex (`globRegex`),
 // the linear matcher and the strict-coverage search all read them. The regex
 // has no flags, so its `.` stops at a line terminator, its `$` matches only at
 // the end, and it reads UTF-16 code units, as the automaton does; a
@@ -1138,6 +1146,8 @@ function tokenRegex(token: Token): string {
 
 type Token =
   | { readonly kind: "any_run" }
+  // `(?:.*/)?`: zero or more whole directories.
+  | { readonly kind: "dir_run" }
   | { readonly kind: "seg_run" }
   | { readonly kind: "seg_one" }
   | { readonly kind: "lit"; readonly ch: string }
@@ -1147,6 +1157,7 @@ type Token =
   | { readonly kind: "class"; readonly negated: boolean; readonly members: ReadonlySet<string> };
 
 const ANY_RUN: Token = { kind: "any_run" };
+const DIR_RUN: Token = { kind: "dir_run" };
 const SEG_RUN: Token = { kind: "seg_run" };
 const SEG_ONE: Token = { kind: "seg_one" };
 const ALL_RUN: Token = { kind: "all_run" };
@@ -1192,7 +1203,13 @@ function doubleStarTokens(pattern: string): Token[] {
   while (i < pattern.length) {
     const c = pattern[i]!;
     if (c === "*" && pattern[i + 1] === "*") {
-      tokens.push(ANY_RUN);
+      // A `**/` that starts a segment, with more pattern after it, spans whole
+      // directories: `**/plan.md` must not match `myplan.md`. One that ends
+      // the pattern (`docs/**/`) keeps reaching every file below, so it stays
+      // a run.
+      const startsSegment = i === 0 || pattern[i - 1] === "/";
+      const dirsOnly = startsSegment && pattern[i + 2] === "/" && i + 3 < pattern.length;
+      tokens.push(dirsOnly ? DIR_RUN : ANY_RUN);
       i += 2;
       if (pattern[i] === "/") i += 1;
     } else if (c === "*") {
@@ -1571,8 +1588,9 @@ function fnmatchCharAccepts(c: FnmatchChar, cp: number): boolean {
 // The token automaton
 // ----------------------------------------------------------------------
 
+/** A token that repeats, and that the automaton may skip on entering it. */
 function isRun(token: Token): boolean {
-  return token.kind === "any_run" || token.kind === "seg_run" || token.kind === "all_run";
+  return token.kind === "any_run" || token.kind === "dir_run" || token.kind === "seg_run" || token.kind === "all_run";
 }
 
 /**
@@ -1582,6 +1600,7 @@ function isRun(token: Token): boolean {
 function tokenAccepts(token: Token, ch: string | null): boolean {
   switch (token.kind) {
     case "any_run":
+    case "dir_run":
       return ch === null || !LINE_TERMINATORS.has(ch);
     case "seg_run":
     case "seg_one":
@@ -1600,7 +1619,9 @@ function tokenAccepts(token: Token, ch: string | null): boolean {
  * Append `state` and every state a run token can skip to from it, keeping
  * `out` ascending and duplicate-free. States arrive in ascending order and a
  * run only skips to the next state, so the closure of each is a contiguous
- * run of states: one already reached adds nothing new.
+ * run of states: one already reached adds nothing new. A directory run that
+ * `advance` keeps without its skip is never entered later in the same step:
+ * only states before it enter it, and they come first.
  *
  * The work is proportional to the states produced, never to the pattern's
  * length: the search charges each step at the states it carries, and a step
@@ -1625,8 +1646,16 @@ function startStates(tokens: ReadonlyArray<Token>): number[] {
 function advance(states: ReadonlyArray<number>, tokens: ReadonlyArray<Token>, ch: string | null): number[] {
   const out: number[] = [];
   for (const i of states) {
-    if (i >= tokens.length || !tokenAccepts(tokens[i]!, ch)) continue;
-    pushClosed(out, isRun(tokens[i]!) ? i : i + 1, tokens);
+    const token = tokens[i];
+    if (token === undefined || !tokenAccepts(token, ch)) continue;
+    if (token.kind === "dir_run") {
+      // A directory run that has read part of a name stays in it without
+      // skipping: it may leave only through the `/` that ends a directory.
+      if (out.length === 0 || i > out[out.length - 1]!) out.push(i);
+      if (ch === "/") pushClosed(out, i + 1, tokens);
+    } else {
+      pushClosed(out, isRun(token) ? i : i + 1, tokens);
+    }
   }
   return out;
 }

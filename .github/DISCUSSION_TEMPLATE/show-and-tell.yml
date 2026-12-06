@@ -11,7 +11,7 @@ body:
     attributes:
       label: What you built / how you use it
       description: The setup, the workflow, what problem it solves for you. Screenshots / terminal recordings welcome.
-      placeholder: "I have 3 parallel claude sessions in worktrees that all coordinate on docs/plans/. My tracked.yaml looks like ..."
+      placeholder: "I have 3 parallel claude sessions in one checkout that all coordinate on docs/plans/. My tracked.yaml looks like ..."
     validations:
       required: true
 
