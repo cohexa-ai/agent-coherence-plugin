@@ -211,7 +211,7 @@ test("only a literal ./ is stripped from an entry, so a dotfile entry keeps its 
   assert.deepEqual(policy.strictPatternsCovering("./.env"), []);
 });
 
-test("a root-level path is covered by a leading **/ (the slash after ** is swallowed)", () => {
+test("a root-level path is covered by a leading **/ (it matches zero or more whole directories)", () => {
   const policy = policyWith({ strict: ["**/plan.md"] });
   assert.equal(policy.isStrictMode("plan.md"), true);
   assert.deepEqual(policy.strictPatternsCovering("plan.md"), ["**/plan.md"]);
@@ -267,7 +267,7 @@ test("the overlap search takes the Python coordinator's steps, entry for entry",
     [{ strict: ["CLAUDE.md"] }, [
       ["*.md", true, 10], ["C?AUDE.md", true, 10], ["[C]LAUDE.md", true, 10], ["**", true, 27], ["*/CLAUDE.md", false, 10],
     ]],
-    [{ strict: ["**"] }, [["notes/**", true, 1255], ["docs/**", true, 916], ["*.md", true, 675], ["plan.md", true, 629]]],
+    [{ strict: ["**"] }, [["notes/**", true, 1121], ["docs/**", true, 916], ["*.md", true, 675], ["plan.md", true, 580]]],
     // A literal strict path costs one step per code point, not per UTF-16 unit.
     [{ tracked: ["notes/**"], strict: ["notes/\u{1F600}.md"] }, [["*.md", true, 11], ["notes/?.md", true, 11]]],
     // The search reads a pattern without ** per code point.
@@ -313,13 +313,14 @@ test("the spawn names an ignored pattern strict overrides, once", () => {
 // -------------------------------------- the automaton agrees with the matcher
 
 // Every shape both grammars have. With **: runs, a segment run, a segment
-// character, the slash swallowed after **, and a run meeting a segment
-// boundary. Without: runs and '?' that cross '/', classes plain, negated and
-// ranged, and an unterminated '['.
+// character, whole directories after a segment-leading **/, the slash
+// swallowed after any other **, and a run meeting a segment boundary.
+// Without: runs and '?' that cross '/', classes plain, negated and ranged,
+// and an unterminated '['.
 const GRAMMAR = [
   "a", "a.x", "x", "*", "?", "**", "**/a", "a/**", "a/**/b", "**/*", "**/a?", "**/*.x", "a?",
   "a*b", "*.x", "a/*", "*/b", "?/?", "[a]", "a[", "**/a*b", "*x/**", "a*/**", "a?b",
-  "[ab]", "[!a]", "[a-b]/x", "a[!x]b", "/x/a",
+  "[ab]", "[!a]", "[a-b]/x", "a[!x]b", "/x/a", "a/**/", "a**/b",
 ];
 const RUN_HEAVY = ["**/*a*b", "**/**/**/a", "a/**/*/*b*", "**/*a*/*b*", "*/**/*x*"];
 const DOUBLE_STAR = GRAMMAR.filter((p) => p.includes("**"));
@@ -347,6 +348,39 @@ test("the linear matcher agrees with the regex on every short path, line termina
     }
   }
   assert.deepEqual(disagree, []);
+});
+
+test("a segment-leading **/ matches whole directories, so **/plan.md never matches myplan.md", () => {
+  for (const [path, pattern, expected] of [
+    ["plan.md", "**/plan.md", true],
+    ["a/plan.md", "**/plan.md", true],
+    ["a/b/plan.md", "**/plan.md", true],
+    ["myplan.md", "**/plan.md", false],
+    ["implementation_plan.md", "**/plan.md", false],
+    ["a/myplan.md", "**/plan.md", false],
+    ["docs/plan.md", "docs/**/plan.md", true],
+    ["docs/x/plan.md", "docs/**/plan.md", true],
+    ["docs/myplan.md", "docs/**/plan.md", false],
+    // A **/ that ends the pattern still reaches every file below.
+    ["docs/plan.md", "docs/**/", true],
+    ["docs/a/b.md", "docs/**/", true],
+    // Inside a segment, ** stays a run of any characters.
+    ["axb", "a**/b", true],
+    ["a/x/b", "a**/b", true],
+    // Over the regex run limit, matched by stepping the tokens.
+    ["x/plan.md", "**/**/plan.md", true],
+    ["xplan.md", "**/**/plan.md", false],
+  ] as const) {
+    assert.equal(globMatch(path, pattern), expected, `${path} ~ ${pattern}`);
+  }
+});
+
+test("the default policy tracks plan.md at any depth and leaves names that only end in it untracked", () => {
+  const policy = policyWith({});
+  for (const path of ["plan.md", "a/plan.md", "a/b/task.md", "spec.md"]) assert.equal(policy.isTracked(path), true, path);
+  for (const path of ["myplan.md", "mytask.md", "implementation_plan.md", "a/myplan.md", "docs/myspec.md"]) {
+    assert.equal(policy.isTracked(path), false, path);
+  }
 });
 
 test("globMatch stays exact over the run limit, where it steps the automaton", () => {
@@ -574,7 +608,9 @@ test("an untrack request that spends its whole budget on long patterns still ans
   // much: scanning every token of every pattern on each step let maximal
   // entries against maximal tracked patterns hold the coordinator's one
   // thread for seconds, past the 5 s hook timeout on a loaded host.
-  const tracked = Array.from({ length: 20 }, (_, i) => "**/" + String.fromCharCode(97 + i).repeat(1017) + "*.md");
+  // A ** with no / after it is a run of any characters, which keeps the search
+  // from settling early on a shared path.
+  const tracked = Array.from({ length: 20 }, (_, i) => "**" + String.fromCharCode(97 + i).repeat(1017) + "*.md");
   const policy = policyWith({ tracked, strict: ["**/*.md"] });
   const entries = Array.from({ length: 20 }, () => "?".repeat(1018) + "**");
   const before = automatonStepsTaken();
