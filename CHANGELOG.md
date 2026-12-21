@@ -6,7 +6,17 @@ Alpha — APIs and the `hooks.json` wire shape may change before `v1.0`.
 
 The canonical release-notes surface is [GitHub Releases](https://github.com/Cohexa-ai/agent-coherence-plugin/releases); this file mirrors that history in a structured format for operators who prefer a single browsable timeline.
 
-## [Unreleased]
+## [0.8.0] — 2026-12-20
+
+**The plugin's Node hook client can deny an edit of a strict-mode file another agent holds, behind the same workspace setting the `agent-coherence` hook client reads, which is off by default; a plugin upgrade now reaches workspaces on the Python coordinator and no longer rewrites plugin data that is in use; the default `**/plan.md`, `**/task.md` and `**/spec.md` patterns stop matching names that only end in those; and the Node coordinator refuses names under the reserved `subject:` prefix.**
+
+**Upgrade note:**
+
+- **Restart the Node coordinator.** A Node coordinator that an earlier plugin started keeps serving its workspace after the update, with the old behavior, until it stops. From the workspace root, check that `ps -p "$(head -n 1 .coherence/server.pid)" -o command=` names `dist/coordinator.js`, run `kill "$(head -n 1 .coherence/server.pid)"`, then start a new session.
+- **Policy patterns.** A `**/` that starts a path segment now matches whole directories only, so `**/plan.md` no longer tracks `myplan.md` or `implementation_plan.md`. A file that was tracked, or strict, only through such a match is no longer tracked (see **Fixed**). On a workspace the Python coordinator serves, the same change needs an `agent-coherence` release after 0.16.1.
+- **Names under `subject:`.** The Node coordinator's pre-edit, post-edit and post-edit-cas answer `HTTP 400` (`subject_unsupported`) for a name that starts with `subject:`, where an untracked one was admitted (see **Changed**).
+- **Held-file deny.** Nothing changes unless `.coherence/hook_on_held` holds `refuse`; with it, the Node hook client now applies the setting too, so the hooks follow it whichever client runs (see **Added**).
+- Pair this plugin with the `agent-coherence` release after 0.16.1, which carries the same deny wording and pattern matching.
 
 ### Added
 
