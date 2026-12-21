@@ -1,5 +1,7 @@
 # agent-coherence (Claude Code plugin)
 
+Website: [agent-coherence.dev/plugin](https://agent-coherence.dev/plugin/?utm_source=github&utm_medium=readme&utm_campaign=agent-coherence-plugin-repo)
+
 [![CI](https://github.com/Cohexa-ai/agent-coherence-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Cohexa-ai/agent-coherence-plugin/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Cohexa-ai/agent-coherence-plugin)](https://github.com/Cohexa-ai/agent-coherence-plugin/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
