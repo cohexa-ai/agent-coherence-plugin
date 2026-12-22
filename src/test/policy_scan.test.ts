@@ -196,6 +196,12 @@ test("a key's level is refused before a problem met later inside the key", () =>
   assert.equal(scanProblem(body), ` near line 2, column 65: ${NESTING}`);
 });
 
+test("a second alias of a list or mapping ends the scan without waiting on the key around it", () => {
+  // The library's scan reads on to the key's `:` and reports the level at column 65; both refuse the file.
+  const body = "- &b [x]\n- " + nest("[", "{k: *b, j: *b}: v", "]", 62);
+  assert.equal(scanProblem(body), " near line 2, column 69: *b aliases a list or mapping");
+});
+
 test("a mapping's level and its key's text crossing at one position: the level is refused", () => {
   // 65530 + 7 characters: the key's own text crosses the text bound where the mapping opens.
   const body = (key: string): string => "- " + x(65530) + "\n- " + nest("[", key + ": v", "]", 63);

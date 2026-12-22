@@ -16,7 +16,8 @@
  * the scan classifies each frame before it counts text or a level; see
  * `PolicyEventScan`. Python's parser also reads up to 1024 characters ahead
  * for a key's `:` and opens the mapping first, so a refusal met inside a key
- * waits for that `:` or the window's end, and the earliest one is reported.
+ * waits for that `:` or the window's end, and the earliest one is reported;
+ * a second alias of a list or mapping ends the wait.
  * Imports only js-yaml, so the hook client's lazy policy import stays small.
  */
 import { load, Schema, Type, YAMLException, type EventType, type Mark, type State } from "js-yaml";
@@ -389,9 +390,15 @@ class PolicyEventScan {
     if (anchor !== null) this.anchoredChars.set(anchor, chars);
   }
 
+  /**
+   * An alias of a list or mapping met while a refusal waits on a key ends the
+   * pass: the file is refused either way, so the pass reads no further into it.
+   */
   private seeAlias(name: string, target: unknown, mark: number): void {
     if (this.collectionNames.has(name) || (typeof target === "object" && target !== null)) {
+      const heldBefore = this.held;
       this.refuse(`*${policyExcerpt(name)} aliases a list or mapping`, mark);
+      if (heldBefore !== null) this.throwHeld(this.held ?? heldBefore);
     }
     this.count(this.anchoredChars.get(name) ?? 0, mark);
   }
