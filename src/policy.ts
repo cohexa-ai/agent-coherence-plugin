@@ -56,6 +56,7 @@ import { writeFileSync, renameSync, mkdirSync, rmSync, lstatSync, realpathSync, 
 import { join, dirname, basename, isAbsolute, relative, sep } from "node:path";
 import { dump as yamlDump, load as yamlLoad, type YAMLException } from "js-yaml";
 import { NOT_REGULAR, readRegularFile } from "./disk_content.js";
+import { escapeControlChars } from "./policy_scan.js";
 import {
   exceedsFoldLimit,
   foldOneCodePoint,
@@ -776,33 +777,6 @@ function describeYamlValue(value: unknown): string {
 /** `.coherence/tracked.yaml`, the way the rest of the coordinator's prose names these files. */
 function policyFileName(yamlPath: string): string {
   return `${basename(dirname(yamlPath))}/${basename(yamlPath)}`;
-}
-
-/**
- * Characters a refusal must never print raw: controls (Cc), format characters
- * (Cf: zero-width, bidi marks, embeddings and isolates, the Arabic letter mark,
- * soft hyphen, BOM, tags), and line/paragraph separators. By category rather
- * than by list, so a format character nobody listed is still caught; the tag
- * block is named because its unassigned code points are Cn, not Cf.
- */
-const HIDDEN_CHAR = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{E0000}-\u{E007F}]/u;
-
-/**
- * Both CLIs print the refusal to a terminal, and the parser's reason quotes
- * file content that could make the printed line read differently from what it
- * is. Iterates by code point: a tag character is two UTF-16 units.
- */
-function escapeControlChars(text: string): string {
-  let out = "";
-  for (const c of text) {
-    out += HIDDEN_CHAR.test(c) ? escapeCodePoint(c.codePointAt(0)!) : c;
-  }
-  return out;
-}
-
-/** `\uXXXX`, or `\u{...}` for a code point outside the BMP. */
-function escapeCodePoint(code: number): string {
-  return code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, "0")}`;
 }
 
 function unloadableMessage(
