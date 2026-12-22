@@ -240,10 +240,10 @@ export class TrackedArtifactPolicy {
     const overridden = policy.ignoredPatternsOverriddenByStrict();
     if (overridden.length > 0) {
       process.stderr.write(
-        `agent-coherence: WARNING — ignored pattern(s) ${overridden.join(", ")} cover paths in ` +
-          `strict mode; strict wins, so those paths stay tracked and enforced. To stop enforcing ` +
-          `a strict path, remove its entry from .coherence/strict_mode.yaml and restart the ` +
-          `coordinator.\n`,
+        `agent-coherence: WARNING — ignored pattern(s) ${excerptList(overridden)} cover paths in ` +
+          `strict mode; strict wins, so those paths stay tracked and enforced (#261). To stop ` +
+          `enforcing a strict path, remove its entry from .coherence/strict_mode.yaml and restart ` +
+          `the coordinator.\n`,
       );
     }
     return policy;
@@ -777,6 +777,30 @@ function describeYamlValue(value: unknown): string {
 /** `.coherence/tracked.yaml`, the way the rest of the coordinator's prose names these files. */
 function policyFileName(yamlPath: string): string {
   return `${basename(dirname(yamlPath))}/${basename(yamlPath)}`;
+}
+
+/** Names listed in a start-time warning before the rest are counted. */
+const MAX_WARNED_NAMES = 10;
+/** Code points of one name kept in a warning. */
+const MAX_WARNED_NAME_CODE_POINTS = 200;
+
+/**
+ * One name for a log line: JSON-quoted, cut at 200 code points (never inside
+ * a surrogate pair) with the full length stated, and control, format and
+ * line-separator characters escaped so the name cannot split the line.
+ */
+function quotedExcerpt(text: string): string {
+  const points = Array.from(text);
+  if (points.length <= MAX_WARNED_NAME_CODE_POINTS) return escapeControlChars(JSON.stringify(text));
+  const kept = points.slice(0, MAX_WARNED_NAME_CODE_POINTS).join("");
+  return `${escapeControlChars(JSON.stringify(kept))}... (${points.length} characters in all)`;
+}
+
+/** The first ten names, quoted, then how many more there are. */
+function excerptList(names: string[]): string {
+  const shown = names.slice(0, MAX_WARNED_NAMES).map(quotedExcerpt).join(", ");
+  const rest = names.length - MAX_WARNED_NAMES;
+  return rest > 0 ? `${shown} and ${rest} more` : shown;
 }
 
 function unloadableMessage(
