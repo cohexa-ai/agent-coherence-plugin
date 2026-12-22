@@ -10,7 +10,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { load as yamlLoad, Schema, Type, YAMLException, type Mark, type State } from "js-yaml";
-import { policyYamlProblem, scanNewPolicyYaml, scanPolicyYaml } from "../policy_scan.js";
+import { escapeControlChars, policyYamlProblem, scanNewPolicyYaml, scanPolicyYaml } from "../policy_scan.js";
 
 const TEXT = "the text it holds, aliases written out, is longer than 65536 characters";
 const NESTING = "collections nest deeper than 64 levels";
@@ -272,6 +272,11 @@ test("warning form: characters that are not printable are escaped", () => {
   const thrown = caught(() => scanPolicyYaml("- *a\u200bb\n"));
   assert.ok(thrown instanceof YAMLException);
   assert.equal(policyYamlProblem(thrown), ' near line 1, column 7: unidentified alias "a\\u200bb"');
+});
+
+test("warning form: hidden characters take the plugin's \\u escapes, a log-only form", () => {
+  // Not the library's form: Python writes \x7f, \x85 and \U000e0041 here.
+  assert.equal(escapeControlChars("a\x7fb\x85c\u{e0041}d"), "a\\u007fb\\u0085c\\u{e0041}d");
 });
 
 /** js-yaml's listener calls on the scan's schema, with the state fields the scan reads. */
