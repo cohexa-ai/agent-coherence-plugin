@@ -635,7 +635,7 @@ function codePointHead(text: string, limit: number): string {
 }
 
 /** A name as the library's refusal quotes it: whole up to 200 code points, else its head and length. */
-function policyExcerpt(name: string): string {
+export function policyExcerpt(name: string): string {
   const length = codePointLength(name);
   return length <= EXCERPT_CHARS ? name : `${codePointHead(name, EXCERPT_CHARS)}... (${length} characters in all)`;
 }
