@@ -129,7 +129,7 @@ Easiest way to test end-to-end: open two terminals in the same repo (sections [Q
 
 The marketplace add resolves to the latest published release. To pin a specific version: `/plugin marketplace add Cohexa-ai/agent-coherence-plugin@v0.3.1`.
 
-**Two backends. As of v0.4.0, a fresh install needs neither step below** — a new workspace defaults to the **Node backend**, which self-provisions on first session (no `pip install`, no manual config). The paths below are for the Python backend or for an explicit choice.
+**Two backends. As of v0.4.0, a fresh install needs neither step below** — a new workspace defaults to the **Node backend**, which self-provisions on first session (no `pip install`, no manual config). The paths below are for the Python backend or for an explicit choice. A workspace stays on the backend its first session chose, so if it will need a feature only the Python backend serves, such as the effect-outcome record, choose Python before that session (see **The effect-outcome record needs the Python backend** below).
 
 **A. Python backend (richest feature set; the default for workspaces created before this change).** Install the library that provides the coordinator + hook client:
 
@@ -141,13 +141,27 @@ command -v agent-coherence-coordinator
 command -v agent-coherence-hook-client
 ```
 
+Installing the library does not select the Python backend: on a fresh workspace with a usable Node runtime, the first session still picks Node and writes `node` to `.coherence/coordinator_backend`. To run a workspace on the Python backend, select it before its first session, with `agent-coherence` 0.17.0 or later for the effect-outcome record (see **The effect-outcome record needs the Python backend** below).
+
 **B. Node backend (zero-Python — the default for fresh workspaces).** The plugin's Node coordinator — built from the packaged `src/` into the plugin data dir on first session (marketplace installs ship no prebuilt `dist/`) — runs all six hooks, the track/untrack/status CLIs, and strict mode with **no Python required** (needs **Node 22, 24, or 25** — the majors where `better-sqlite3` ships prebuilts). A fresh workspace selects this automatically. An existing workspace whose `.coherence/state.db` the Python coordinator created cannot move to Node: the Node coordinator fails closed on that store, and no tool converts one. To choose Node explicitly for a workspace that has no store yet:
 
 ```bash
 mkdir -p .coherence && printf 'node\n' > .coherence/coordinator_backend
 ```
 
-See [§ Coordinator backends](#architecture) for the selection rules and the one remaining Python-only helper (`agent-coherence-migrate-deny`). Both backends speak the same **hook** wire contract — the decision envelope every hook returns is pinned byte-for-byte against Python by the library's `protocol_corpus` fixtures (against `agent-coherence` releases after 0.14.1; see the Library compatibility note below). A pre-edit that opts in with `"if_unheld": true` is the exception: both backends refuse it with the same `other_holder` answer while another agent holds the file, but Node admits one without a caller principal where Python answers `HTTP 400`, and Node's refusal never carries Python's `handoff` key. Node's `/status` carries `pre_edit_if_unheld: true` at every tier, so a client can tell it from plugin 0.6.0, which takes the file from its holder. A file name that starts with `subject:`, and an untracked key that does, is another exception: the Node coordinator refuses it on pre-edit, post-edit and post-edit-cas with `HTTP 400` (`subject_unsupported`), where the Python coordinator treats it as an ordinary name (see [Strict mode](#strict-mode)). The diagnostic endpoints (`GET /status`, `GET /health`) and preemption-notice prose are **not** converged; see [§ Known limitations](#known-limitations).
+See [§ Coordinator backends](#architecture) for the selection rules, and [Known limitations](#known-limitations) for what needs the Python backend, the `agent-coherence-migrate-deny` helper among it. Both backends speak the same **hook** wire contract — the decision envelope every hook returns is pinned byte-for-byte against Python by the library's `protocol_corpus` fixtures (against `agent-coherence` releases after 0.14.1; see the Library compatibility note below). A pre-edit that opts in with `"if_unheld": true` is the exception: both backends refuse it with the same `other_holder` answer while another agent holds the file, but Node admits one without a caller principal where Python answers `HTTP 400`, and Node's refusal never carries Python's `handoff` key. Node's `/status` carries `pre_edit_if_unheld: true` at every tier, so a client can tell it from plugin 0.6.0, which takes the file from its holder. A file name that starts with `subject:`, and an untracked key that does, is another exception: the Node coordinator refuses it on pre-edit, post-edit and post-edit-cas with `HTTP 400` (`subject_unsupported`), where the Python coordinator treats it as an ordinary name (see [Strict mode](#strict-mode)). The diagnostic endpoints (`GET /status`, `GET /health`) and preemption-notice prose are **not** converged; see [§ Known limitations](#known-limitations).
+
+**The effect-outcome record needs the Python backend.** The `agent-coherence` library's [effect-outcome record](https://github.com/Cohexa-ai/agent-coherence/blob/main/docs/guide.md#effect-outcome-record) notes that a side effect (a payment, a deploy, a message) is about to run, and later its outcome, so a retry after a timeout or a crash can tell that the effect may already have run. Only the Python coordinator, in `agent-coherence` 0.17.0 or later, serves it; the Node coordinator answers its requests with `404`. A workspace stays on the backend that created its store, so if you need the record, select the Python backend before the workspace's first session, while it has no store yet. From the repository root (for a linked worktree, the main checkout's root), run:
+
+```bash
+pip install "agent-coherence>=0.17.0"
+command -v agent-coherence-coordinator
+
+# Writes the selection only while the workspace has no store yet (exit 10, "fresh")
+agent-coherence-coordinator --check-store; [ $? -eq 10 ] && mkdir -p .coherence && printf 'python\n' > .coherence/coordinator_backend
+```
+
+On a workspace whose store the Node coordinator created, `--check-store` answers `foreign` (or `live` while that coordinator runs) and nothing is written: the Python coordinator fails closed on that store, which would leave the workspace with no coordinator and every hook failing open, and no tool converts a store between backends. If `python` was already written there, write `node` back (`printf 'node\n' > .coherence/coordinator_backend`); deleting the file is not enough, because a workspace that has a store defaults to the Python backend.
 
 After install, restart any running `claude` sessions in your workspace so the new `SessionStart` hook fires.
 
