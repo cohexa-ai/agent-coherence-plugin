@@ -54,8 +54,19 @@
 import { randomBytes } from "node:crypto";
 import { writeFileSync, renameSync, mkdirSync, rmSync, lstatSync, realpathSync, type Stats } from "node:fs";
 import { join, dirname, basename, isAbsolute, relative, sep } from "node:path";
-import { dump as yamlDump, load as yamlLoad, type YAMLException } from "js-yaml";
+import { dump as yamlDump, load as yamlLoad, YAMLException } from "js-yaml";
 import { NOT_REGULAR, readRegularFile } from "./disk_content.js";
+import {
+  codePointHead,
+  codePointLength,
+  escapeControlChars,
+  EXCERPT_CHARS,
+  PolicyScanRefusal,
+  policyExcerpt,
+  policyYamlProblem,
+  scanNewPolicyYaml,
+  scanPolicyYaml,
+} from "./policy_scan.js";
 import {
   exceedsFoldLimit,
   foldOneCodePoint,
@@ -239,10 +250,10 @@ export class TrackedArtifactPolicy {
     const overridden = policy.ignoredPatternsOverriddenByStrict();
     if (overridden.length > 0) {
       process.stderr.write(
-        `agent-coherence: WARNING — ignored pattern(s) ${overridden.join(", ")} cover paths in ` +
-          `strict mode; strict wins, so those paths stay tracked and enforced. To stop enforcing ` +
-          `a strict path, remove its entry from .coherence/strict_mode.yaml and restart the ` +
-          `coordinator.\n`,
+        `agent-coherence: WARNING — ignored pattern(s) ${excerptList(overridden)} cover paths in ` +
+          `strict mode; strict wins, so those paths stay tracked and enforced (#261). To stop ` +
+          `enforcing a strict path, remove its entry from .coherence/strict_mode.yaml and restart ` +
+          `the coordinator.\n`,
       );
     }
     return policy;
@@ -621,15 +632,14 @@ export class PolicyRef {
  *   returns `added: []`;
  * - append one double-quoted `- "<p>"` line per entry, preserving existing
  *   content (Python writes them unquoted until Cohexa-ai/agent-coherence#284);
- * - refuse, writing nothing, when the file cannot be read, does not load as a
- *   list, or would not load back as its old entries plus the new ones → route
- *   maps to 400. For the last two Python appends anyway, reporting success for
- *   an entry that never takes effect; for an unreadable file it also writes
- *   nothing but answers 500;
+ * - refuse, writing nothing, with Python's text for each → route maps to 400,
+ *   in Python's order: a file that cannot be read or is larger than
+ *   MAX_POLICY_YAML_BYTES; a file the loader's scan refuses or that does not
+ *   load as a list; then for the new content, the byte cap
+ *   (`policy YAML cap of 65536 bytes would be exceeded`), the loader's scan,
+ *   and a load back as the old entries plus the new ones;
  * - a symlink or anything else that is not a regular file counts as a file it
- *   cannot read: it is never read through, renamed over or waited on (#248);
- * - byte cap → throws with Python's exact message
- *   (`policy YAML cap of 65536 bytes would be exceeded`) → route maps to 400.
+ *   cannot read: it is never read through, renamed over or waited on (#248).
  *
  * Locking note (deliberate divergence from Python's fcntl.flock): all Node
  * writes flow through the single coordinator process whose handlers are
@@ -672,25 +682,7 @@ export function appendPolicyYaml(
   // reads the same file.
   const newLines = yamlDump(trulyNew, { forceQuotes: true, quotingType: '"', lineWidth: -1 });
   const newContent = existing !== "" ? trimTrailingNewlines(existing) + "\n" + newLines : newLines;
-  // A block line after a [ ... ] list, an indented list or a "..." end marker
-  // stops valid files parsing, which would erase entries that were working.
-  const written = readPolicyEntries(newContent);
-  const expected = [...current.entries, ...trulyNew];
-  if (
-    !("entries" in written) ||
-    written.entries.length !== expected.length ||
-    written.entries.some((entry, i) => entry !== expected[i])
-  ) {
-    throw new Error(
-      `${name} cannot take a new line without breaking what it holds ` +
-        `(such as a [ ... ] list, an indented list, a "..." end marker or a lone ~ or null); ` +
-        `nothing was written. ` +
-        REWRITE_HINT,
-    );
-  }
-  if (Buffer.byteLength(newContent, "utf8") > MAX_POLICY_YAML_BYTES) {
-    throw new Error(`policy YAML cap of ${MAX_POLICY_YAML_BYTES} bytes would be exceeded`);
-  }
+  refuseUnlessAppendable(newContent, name, [...current.entries, ...trulyNew]);
 
   // A random name, created exclusively: a fixed `<file>.tmp` written with a
   // plain write follows a symlink planted at that path, so a repository could
@@ -706,16 +698,60 @@ export function appendPolicyYaml(
   return { added: trulyNew, rejected };
 }
 
-/** The text an append to `yamlPath` starts from, or an error naming `name` that writes nothing. */
+/**
+ * Throws, writing nothing, when `newContent` is past the byte cap, holds what
+ * the loader's scan refuses, or would not load back as `expected`. The cap
+ * first: past it the load-back can refuse too, and only the cap says what to
+ * do. Then the scan, so content the new entries take past a scan rule is
+ * refused for that rule, not for its shape.
+ */
+function refuseUnlessAppendable(newContent: string, name: string, expected: ReadonlyArray<string>): void {
+  if (Buffer.byteLength(newContent, "utf8") > MAX_POLICY_YAML_BYTES) {
+    throw new Error(`policy YAML cap of ${MAX_POLICY_YAML_BYTES} bytes would be exceeded`);
+  }
+  const refusal = scanNewPolicyYaml(newContent);
+  if (refusal !== null) {
+    throw new Error(
+      `${name} would load as no entries with the new entries in it; nothing was written. ` +
+        `The parser would stop${policyYamlProblem(refusal)}. ${REWRITE_HINT}`,
+    );
+  }
+  // A block line after a [ ... ] list, an indented list or a "..." end marker
+  // stops valid files parsing, which would erase entries that were working.
+  if (!loadsAs(readPolicyEntries(newContent), expected)) {
+    throw new Error(
+      `${name} cannot take a new line without breaking what it holds ` +
+        `(such as a [ ... ] list, an indented list, a "..." end marker or a lone ~ or null); ` +
+        `nothing was written. ` +
+        REWRITE_HINT,
+    );
+  }
+}
+
+function loadsAs(read: PolicyEntries, expected: ReadonlyArray<string>): boolean {
+  if (!("entries" in read) || read.entries.length !== expected.length) return false;
+  return read.entries.every((entry, i) => entry === expected[i]);
+}
+
+/**
+ * The text an append to `yamlPath` starts from, or an error naming `name`
+ * that writes nothing. Read with the byte cap, as the loader reads it.
+ */
 function readExistingPolicy(yamlPath: string, name: string): string {
   try {
-    return readRegularFile(yamlPath).toString("utf8");
+    return readRegularFile(yamlPath, MAX_POLICY_YAML_BYTES).toString("utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ELOOP") {
       throw new Error(
         `${name} is a symlink; nothing was written. ` +
           `Replace it with a copy of the file it names, or mount a directory at .coherence.`,
+      );
+    }
+    if (code === "EFBIG") {
+      throw new Error(
+        `${name} is larger than ${MAX_POLICY_YAML_BYTES} bytes, so it loads as no entries; nothing was written. ` +
+          `Remove entries until it is smaller, then retry.`,
       );
     }
     if (code === NOT_REGULAR) {
@@ -746,19 +782,32 @@ function trimTrailingNewlines(text: string): string {
 }
 
 /**
+ * A policy body as js-yaml builds it, once the loader's scan admits it: the
+ * scan refuses what the Python loader refuses before anything is built. Throws
+ * the scan's refusal, or js-yaml's error.
+ */
+function parsePolicyYaml(text: string): unknown {
+  const refusal = scanPolicyYaml(text);
+  if (refusal !== null) throw refusal;
+  return yamlLoad(text);
+}
+
+/** A policy body's string entries, or why it loads as none: a scan refusal, a parser or build error, or not a list. */
+type PolicyEntries = { entries: string[] } | { parseError: unknown } | { notAList: string };
+
+/**
  * What the loader reads from a policy YAML body: the string entries of a list
  * (an empty or null document reads as none), or why it reads nothing. Mirrors
  * `loadYamlPatterns` without its per-pattern guard, which treats an entry the
- * same wherever it appears.
+ * same wherever it appears. The loader's scan runs first, as it does on every
+ * load, so a body it refuses reads as nothing here too.
  */
-function readPolicyEntries(
-  text: string,
-): { entries: string[] } | { parseError: YAMLException } | { notAList: string } {
+function readPolicyEntries(text: string): PolicyEntries {
   let raw: unknown;
   try {
-    raw = yamlLoad(text);
+    raw = parsePolicyYaml(text);
   } catch (err) {
-    return { parseError: err as YAMLException };
+    return { parseError: err };
   }
   if (raw === null || raw === undefined) return { entries: [] };
   if (!Array.isArray(raw)) return { notAList: describeYamlValue(raw) };
@@ -778,52 +827,53 @@ function policyFileName(yamlPath: string): string {
   return `${basename(dirname(yamlPath))}/${basename(yamlPath)}`;
 }
 
-/**
- * Characters a refusal must never print raw: controls (Cc), format characters
- * (Cf: zero-width, bidi marks, embeddings and isolates, the Arabic letter mark,
- * soft hyphen, BOM, tags), and line/paragraph separators. By category rather
- * than by list, so a format character nobody listed is still caught; the tag
- * block is named because its unassigned code points are Cn, not Cf.
- */
-const HIDDEN_CHAR = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{E0000}-\u{E007F}]/u;
+/** Names listed in a start-time warning before the rest are counted. */
+const MAX_WARNED_NAMES = 10;
 
 /**
- * Both CLIs print the refusal to a terminal, and the parser's reason quotes
- * file content that could make the printed line read differently from what it
- * is. Iterates by code point: a tag character is two UTF-16 units.
+ * One name for a log line: JSON-quoted, cut at 200 code points (never inside
+ * a surrogate pair) with the full length stated, and control, format and
+ * line-separator characters escaped so the name cannot split the line.
  */
-function escapeControlChars(text: string): string {
-  let out = "";
-  for (const c of text) {
-    out += HIDDEN_CHAR.test(c) ? escapeCodePoint(c.codePointAt(0)!) : c;
-  }
-  return out;
+function quotedExcerpt(text: string): string {
+  const length = codePointLength(text);
+  if (length <= EXCERPT_CHARS) return escapeControlChars(JSON.stringify(text));
+  return `${escapeControlChars(JSON.stringify(codePointHead(text, EXCERPT_CHARS)))}... (${length} characters in all)`;
 }
 
-/** `\uXXXX`, or `\u{...}` for a code point outside the BMP. */
-function escapeCodePoint(code: number): string {
-  return code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, "0")}`;
+/** The first ten names, quoted, then how many more there are. */
+function excerptList(names: string[]): string {
+  const shown = names.slice(0, MAX_WARNED_NAMES).map(quotedExcerpt).join(", ");
+  const rest = names.length - MAX_WARNED_NAMES;
+  return rest > 0 ? `${shown} and ${rest} more` : shown;
 }
 
-function unloadableMessage(
-  name: string,
-  problem: { parseError: YAMLException } | { notAList: string },
-): string {
+function unloadableMessage(name: string, problem: { parseError: unknown } | { notAList: string }): string {
   if ("notAList" in problem) {
     return `${name} holds ${problem.notAList}, not a list, so it loads as no entries; nothing was written. ${REWRITE_HINT}`;
   }
-  // js-yaml's mark can land past the bad token (an unclosed quote is reported
-  // at end of file) and is absent for a multi-document file.
-  const { reason, mark } = problem.parseError;
-  const where = mark ? ` near line ${mark.line + 1}, column ${mark.column + 1}` : "";
-  const cause = /single document/.test(reason ?? "")
-    ? "The file holds more than one YAML document; remove the extra --- separators."
-    : "An unclosed quote or bracket on an earlier line can cause this.";
+  // Line and column are counted as Python counts them, in code points. For a
+  // parser error the position is js-yaml's: it can land past the bad token (an
+  // unclosed quote is reported at end of file) and is absent for a
+  // multi-document file.
   return (
     `${name} is not valid YAML, so it loads as no entries; nothing was written. ` +
-    `The parser stopped${where}: ${escapeControlChars(reason ?? "unknown error")}. ` +
-    `${cause} ${REWRITE_HINT}`
+    `The parser stopped${policyYamlProblem(problem.parseError)}. ` +
+    `${unloadableCause(problem.parseError)}${REWRITE_HINT}`
   );
+}
+
+/**
+ * The sentence naming what likely stopped the parser, with a trailing space,
+ * or none for a body the loader's scan refused: that body parses, and the
+ * problem already names what it holds.
+ */
+function unloadableCause(err: unknown): string {
+  if (err instanceof PolicyScanRefusal) return "";
+  if (err instanceof YAMLException && /single document/.test(err.reason ?? "")) {
+    return "The file holds more than one YAML document; remove the extra --- separators. ";
+  }
+  return "An unclosed quote or bracket on an earlier line can cause this. ";
 }
 
 // ----------------------------------------------------------------------
@@ -1999,33 +2049,37 @@ function loadYamlPatterns(
 ): string[] {
   const surviving: string[] = [];
   for (const item of loadYamlList(yamlPath, rejected, warn)) {
-    if (typeof item !== "string") {
-      rejected.push({
-        pattern: describeNonString(item),
-        reason: `non-string pattern (${typeof item})`,
-      });
-      continue;
-    }
-    const reason = validatePattern(item);
-    if (reason !== null) {
-      rejected.push({ pattern: item, reason });
-      continue;
-    }
-    surviving.push(item);
+    const rejection = rejectionOf(item);
+    if (rejection === null) surviving.push(item as string);
+    else rejected.push(rejection);
   }
   return surviving;
 }
 
 /**
- * A non-string policy entry as rejected-pattern text, without calling the
- * entry's own stringifier: String() on a committed `- {toString: 1}` throws,
- * and on nested aliases it builds every expansion (CWE-776). Only the rejected
- * count reaches /status, so the text need not match Python's str(item).
+ * Null for an entry the policy keeps, else its record as the Python loader
+ * writes it. A non-string entry is named by its type and never converted, so
+ * no value can stop a load; a string the path guard refuses is recorded as a
+ * bounded excerpt.
  */
-function describeNonString(item: unknown): string {
-  const isPrimitive = item === null || (typeof item !== "object" && typeof item !== "function");
-  if (isPrimitive) return String(item);
-  return Array.isArray(item) ? "<list>" : `<${pythonTypeName(item)}>`;
+function rejectionOf(item: unknown): RejectedPattern | null {
+  if (typeof item !== "string") {
+    const typeName = entryTypeName(item);
+    return { pattern: `<${typeName}>`, reason: `non-string pattern (${typeName})` };
+  }
+  const reason = validatePattern(item);
+  return reason === null ? null : { pattern: policyExcerpt(item), reason };
+}
+
+/**
+ * Python's `type(item).__name__` for a rejected entry. `pythonTypeName` names
+ * null and a list as dict, so those two come first. js-yaml loads `4.0` as the
+ * number 4, so a whole float is named int here where Python says float.
+ */
+function entryTypeName(item: unknown): string {
+  if (item === null || item === undefined) return "NoneType";
+  if (Array.isArray(item)) return "list";
+  return pythonTypeName(item);
 }
 
 /** Where a policy read's WARNING lines go: stderr, except on a quiet read. */
@@ -2040,7 +2094,8 @@ const dropWarning: WarningSink = () => undefined;
 /**
  * The top-level list of a policy file, or [] when the file loads as no entries.
  *
- * Missing, empty or null file → []. An unreadable file, malformed YAML or a
+ * Missing, empty or null file → []. An unreadable file, one larger than
+ * MAX_POLICY_YAML_BYTES, malformed YAML, a body the pre-scan refuses or a
  * non-list top level → [] + a WARNING line to `warn` + one rejected entry for
  * the whole file, under the name and reason the Python coordinator records (#192): the
  * warning reaches only the coordinator's log, and the rejected count on
@@ -2050,48 +2105,85 @@ const dropWarning: WarningSink = () => undefined;
  * that could not be read, as on the Python coordinator.
  */
 function loadYamlList(yamlPath: string, rejected: RejectedPattern[], warn: WarningSink): unknown[] {
-  const name = policyFileName(yamlPath);
-  let text: string;
-  try {
-    text = readRegularFile(yamlPath).toString("utf8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR" || code === NOT_REGULAR) return [];
-    if (code === "ELOOP") {
-      warn(`agent-coherence: WARNING — ${yamlPath} is a symlink; it loads as no entries\n`);
-      rejected.push({ pattern: name, reason: "a symlink, so the file loads as no entries" });
-      return [];
-    }
-    warn(
-      `agent-coherence: WARNING — could not read ${yamlPath}; it loads as no entries: ${String(err)}\n`,
-    );
-    rejected.push({ pattern: name, reason: "could not be read, so the file loads as no entries" });
-    return [];
-  }
-
+  const file: PolicyFileLoad = { yamlPath, rejected, warn };
+  const text = readPolicyText(file);
+  if (text === null) return [];
   let raw: unknown;
   try {
-    raw = yamlLoad(text);
+    raw = parsePolicyYaml(text);
   } catch (err) {
-    warn(
-      `agent-coherence: WARNING — malformed YAML at ${yamlPath}; falling back to defaults: ${String(err)}\n`,
-    );
-    rejected.push({ pattern: name, reason: "not valid YAML, so the file loads as no entries" });
-    return [];
+    // The problem and mark only: the error's own message quotes the file's source.
+    return loadsAsNoEntries(file, {
+      warning: `malformed YAML at ${yamlPath}; falling back to defaults. The parser stopped${policyYamlProblem(err)}`,
+      reason: "not valid YAML, so the file loads as no entries",
+    });
   }
-
   if (raw === null || raw === undefined) return [];
   if (!Array.isArray(raw)) {
-    warn(
-      `agent-coherence: WARNING — ${yamlPath} top-level must be a list of patterns; got ${typeof raw}. Ignoring.\n`,
-    );
-    rejected.push({
-      pattern: name,
+    return loadsAsNoEntries(file, {
+      warning: `${yamlPath} top-level must be a list of patterns; got ${typeof raw}. Ignoring.`,
       reason: `top level is ${pythonTypeName(raw)}, not a list, so the file loads as no entries`,
     });
-    return [];
   }
   return raw;
+}
+
+/** One policy file's load: the file, the rejected entries it adds to, and where its warnings go. */
+interface PolicyFileLoad {
+  readonly yamlPath: string;
+  readonly rejected: RejectedPattern[];
+  readonly warn: WarningSink;
+}
+
+/** Why a whole policy file loads as no entries: its WARNING line and its rejected reason. */
+interface NoEntries {
+  readonly warning: string;
+  readonly reason: string;
+}
+
+/** Warns, records the whole file as rejected, and loads it as no entries. */
+function loadsAsNoEntries(file: PolicyFileLoad, why: NoEntries): [] {
+  file.warn(`agent-coherence: WARNING — ${why.warning}\n`);
+  file.rejected.push({ pattern: policyFileName(file.yamlPath), reason: why.reason });
+  return [];
+}
+
+/**
+ * The policy file's text, or null when it loads as no entries: silently when
+ * it is absent or not a regular file, and recorded when it is a symlink,
+ * larger than MAX_POLICY_YAML_BYTES or cannot be read. The read stops at the
+ * cap, so an oversized file is never read whole.
+ */
+function readPolicyText(file: PolicyFileLoad): string | null {
+  try {
+    return readRegularFile(file.yamlPath, MAX_POLICY_YAML_BYTES).toString("utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR" || code === NOT_REGULAR) return null;
+    loadsAsNoEntries(file, unreadable(file.yamlPath, err));
+    return null;
+  }
+}
+
+/** The warning and reason for a policy file the capped read refused. */
+function unreadable(yamlPath: string, err: unknown): NoEntries {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === "ELOOP") {
+    return {
+      warning: `${yamlPath} is a symlink; it loads as no entries`,
+      reason: "a symlink, so the file loads as no entries",
+    };
+  }
+  if (code === "EFBIG") {
+    return {
+      warning: `${yamlPath} is larger than ${MAX_POLICY_YAML_BYTES} bytes; it loads as no entries`,
+      reason: `larger than ${MAX_POLICY_YAML_BYTES} bytes, so the file loads as no entries`,
+    };
+  }
+  return {
+    warning: `could not read ${yamlPath}; it loads as no entries: ${String(err)}`,
+    reason: "could not be read, so the file loads as no entries",
+  };
 }
 
 /**

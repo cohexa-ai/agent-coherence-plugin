@@ -301,6 +301,29 @@ test("a ** pattern keeps its single stars within a segment in the overlap search
   assert.deepEqual(policy.strictPatternsCovering("src/*/*/x/**"), ["src/a/b/x/?"]);
 });
 
+function spawnWarning(load: () => unknown): string {
+  const writes: string[] = [];
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string) => (writes.push(String(chunk)), true)) as typeof process.stderr.write;
+  try {
+    load();
+  } finally {
+    process.stderr.write = original;
+  }
+  return writes.filter((w) => w.includes("strict wins")).join("");
+}
+
+const WARNING_HEAD = "agent-coherence: WARNING \u2014 ignored pattern(s) ";
+const WARNING_TAIL =
+  " cover paths in strict mode; strict wins, so those paths stay tracked and enforced (#261). " +
+  "To stop enforcing a strict path, remove its entry from .coherence/strict_mode.yaml and restart the coordinator.\n";
+
+function overriddenNames(count: number): string[] {
+  return Array.from({ length: count }, (_, i) => `data/n${i}/**`);
+}
+
+const quoteAll = (names: string[]) => names.map((n) => `"${n}"`).join(", ");
+
 test("the spawn names an ignored pattern strict overrides, once", () => {
   const writes: string[] = [];
   const original = process.stderr.write.bind(process.stderr);
@@ -313,7 +336,49 @@ test("the spawn names an ignored pattern strict overrides, once", () => {
   }
   assert.deepEqual(policy.ignoredPatternsOverriddenByStrict(), ["data/**"]);
   assert.equal(writes.filter((w) => w.includes("strict wins")).length, 1);
-  assert.match(writes.join(""), /ignored pattern\(s\) data\/\*\* cover paths in strict mode/);
+  assert.equal(writes.filter((w) => w.includes("strict wins")).join(""), `${WARNING_HEAD}"data/**"${WARNING_TAIL}`);
+});
+
+test("the spawn warning names ten overridden patterns in full", () => {
+  const names = overriddenNames(10);
+  const text = spawnWarning(() => policyWith({ strict: ["data/**"], ignored: names }));
+  assert.equal(text, `${WARNING_HEAD}${quoteAll(names)}${WARNING_TAIL}`);
+});
+
+test("the spawn warning names the first ten in ignored-file order, then counts the rest", () => {
+  const names = overriddenNames(11).reverse();
+  const text = spawnWarning(() => policyWith({ strict: ["data/**"], ignored: names }));
+  assert.equal(text, `${WARNING_HEAD}${quoteAll(names.slice(0, 10))} and 1 more${WARNING_TAIL}`);
+});
+
+test("the spawn warning cuts a long pattern at 200 code points", () => {
+  // The astral character is the 200th code point, so a UTF-16 cut would split it.
+  const longPattern = "data/" + "a".repeat(194) + "\u{1F600}" + "b".repeat(97) + "/**";
+  assert.equal(Array.from(longPattern).length, 300);
+  const text = spawnWarning(() => policyWith({ strict: ["data/**"], ignored: [longPattern] }));
+  const kept = Array.from(longPattern).slice(0, 200).join("");
+  assert.ok(kept.endsWith("\u{1F600}"));
+  assert.equal(text, `${WARNING_HEAD}"${kept}"... (300 characters in all)${WARNING_TAIL}`);
+});
+
+test("the spawn warning stays one line when a pattern holds separator or bidi characters", () => {
+  const root = mkdtempSync(join(tmpdir(), "policy-strict-"));
+  mkdirSync(join(root, ".coherence"), { recursive: true });
+  // A glob star never crosses a line terminator, so each file names the same literals. The YAML holds
+  // double-quoted escapes (the backslash form); the parser yields the characters.
+  const entries = '- "data/a\\u2028b"\n- "data/a\\u202Eb"\n';
+  for (const name of ["tracked.yaml", "strict_mode.yaml", "ignored.yaml"]) {
+    writeFileSync(join(root, ".coherence", name), entries, "utf8");
+  }
+  let text: string;
+  try {
+    text = spawnWarning(() => TrackedArtifactPolicy.load(root));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  assert.equal(text.split("\n").length, 2, "one line plus the trailing newline");
+  assert.ok(text.includes('"data/a\\u2028b", "data/a\\u202eb"'), text);
+  assert.ok(!/[\u2028\u2029\u0085\u202e]/.test(text));
 });
 
 // -------------------------------------- the automaton agrees with the matcher
