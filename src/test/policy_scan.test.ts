@@ -8,6 +8,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { load as yamlLoad, Schema, Type, YAMLException, type Mark, type State } from "js-yaml";
 import { policyYamlProblem, scanNewPolicyYaml, scanPolicyYaml } from "../policy_scan.js";
 
@@ -343,4 +344,12 @@ test("event-shape canary: js-yaml's listener calls keep the shapes the scan reli
     ],
   };
   for (const [body, rows] of Object.entries(shapes)) assert.deepEqual(listenerShape(body), rows, body);
+});
+
+test("the scan module loads nothing but js-yaml, so the hook client's lazy policy import stays small", () => {
+  const built = readFileSync(new URL("../policy_scan.js", import.meta.url), "utf8");
+  const specifiers = [...built.matchAll(/\bimport\b[^"';]*["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']/g)].map(
+    (match) => match[1] ?? match[2],
+  );
+  assert.deepEqual([...new Set(specifiers)], ["js-yaml"]);
 });

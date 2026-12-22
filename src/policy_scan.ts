@@ -23,7 +23,8 @@ import { load, Schema, Type, YAMLException, type EventType, type Mark, type Stat
 
 const MAX_TEXT_CHARS = 64 * 1024;
 const MAX_NESTING = 64;
-const EXCERPT_CHARS = 200;
+/** Code points of a name a refusal, a record or a warning quotes whole; past it, the head and the length. */
+export const EXCERPT_CHARS = 200;
 const PROBLEM_CHARS = 300;
 /** How far past a key's start the library's parser looks for its `:`. */
 const KEY_WINDOW = 1024;
@@ -60,7 +61,6 @@ export function scanPolicyYaml(text: string): PolicyScanRefusal | null {
     load(text, { schema: SCAN_SCHEMA, json: true, listener: scan.listener });
   } catch (err) {
     if (err instanceof PolicyScanRefusal) return err;
-    // js-yaml stopped while a refusal waited on a key's `:`; the refusal came first.
     const held = err instanceof YAMLException ? scan.heldRefusal() : null;
     if (held !== null) return held;
     throw err;
@@ -621,14 +621,14 @@ function unitWidth(text: string, at: number): number {
   return unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? 2 : 1;
 }
 
-function codePointLength(text: string): number {
+export function codePointLength(text: string): number {
   let count = 0;
   for (let i = 0; i < text.length; i += unitWidth(text, i)) count += 1;
   return count;
 }
 
 /** The first `limit` code points of `text`, never half a surrogate pair. */
-function codePointHead(text: string, limit: number): string {
+export function codePointHead(text: string, limit: number): string {
   let end = 0;
   for (let n = 0; n < limit && end < text.length; n += 1) end += unitWidth(text, end);
   return text.slice(0, end);

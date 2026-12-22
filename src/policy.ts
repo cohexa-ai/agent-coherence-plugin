@@ -57,7 +57,10 @@ import { join, dirname, basename, isAbsolute, relative, sep } from "node:path";
 import { dump as yamlDump, load as yamlLoad, YAMLException } from "js-yaml";
 import { NOT_REGULAR, readRegularFile } from "./disk_content.js";
 import {
+  codePointHead,
+  codePointLength,
   escapeControlChars,
+  EXCERPT_CHARS,
   PolicyScanRefusal,
   policyExcerpt,
   policyYamlProblem,
@@ -778,6 +781,17 @@ function trimTrailingNewlines(text: string): string {
   return text.slice(0, end);
 }
 
+/**
+ * A policy body as js-yaml builds it, once the loader's scan admits it: the
+ * scan refuses what the Python loader refuses before anything is built. Throws
+ * the scan's refusal, or js-yaml's error.
+ */
+function parsePolicyYaml(text: string): unknown {
+  const refusal = scanPolicyYaml(text);
+  if (refusal !== null) throw refusal;
+  return yamlLoad(text);
+}
+
 /** A policy body's string entries, or why it loads as none: a scan refusal, a parser or build error, or not a list. */
 type PolicyEntries = { entries: string[] } | { parseError: unknown } | { notAList: string };
 
@@ -791,9 +805,7 @@ type PolicyEntries = { entries: string[] } | { parseError: unknown } | { notALis
 function readPolicyEntries(text: string): PolicyEntries {
   let raw: unknown;
   try {
-    const refusal = scanPolicyYaml(text);
-    if (refusal !== null) return { parseError: refusal };
-    raw = yamlLoad(text);
+    raw = parsePolicyYaml(text);
   } catch (err) {
     return { parseError: err };
   }
@@ -817,8 +829,6 @@ function policyFileName(yamlPath: string): string {
 
 /** Names listed in a start-time warning before the rest are counted. */
 const MAX_WARNED_NAMES = 10;
-/** Code points of one name kept in a warning. */
-const MAX_WARNED_NAME_CODE_POINTS = 200;
 
 /**
  * One name for a log line: JSON-quoted, cut at 200 code points (never inside
@@ -826,10 +836,9 @@ const MAX_WARNED_NAME_CODE_POINTS = 200;
  * line-separator characters escaped so the name cannot split the line.
  */
 function quotedExcerpt(text: string): string {
-  const points = Array.from(text);
-  if (points.length <= MAX_WARNED_NAME_CODE_POINTS) return escapeControlChars(JSON.stringify(text));
-  const kept = points.slice(0, MAX_WARNED_NAME_CODE_POINTS).join("");
-  return `${escapeControlChars(JSON.stringify(kept))}... (${points.length} characters in all)`;
+  const length = codePointLength(text);
+  if (length <= EXCERPT_CHARS) return escapeControlChars(JSON.stringify(text));
+  return `${escapeControlChars(JSON.stringify(codePointHead(text, EXCERPT_CHARS)))}... (${length} characters in all)`;
 }
 
 /** The first ten names, quoted, then how many more there are. */
@@ -2101,10 +2110,7 @@ function loadYamlList(yamlPath: string, rejected: RejectedPattern[], warn: Warni
   if (text === null) return [];
   let raw: unknown;
   try {
-    // The scan refuses what the Python loader refuses before anything is built from it.
-    const refusal = scanPolicyYaml(text);
-    if (refusal !== null) throw refusal;
-    raw = yamlLoad(text);
+    raw = parsePolicyYaml(text);
   } catch (err) {
     // The problem and mark only: the error's own message quotes the file's source.
     return loadsAsNoEntries(file, {
