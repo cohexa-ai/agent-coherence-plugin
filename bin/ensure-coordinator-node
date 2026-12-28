@@ -791,8 +791,9 @@ else
       if ! BUILD="$(find_build "$BUILD_KEY.*")"; then
         # Provisions killed mid-build leave unfinished builds behind.
         collect_builds
-        # npm prints on stdout, where a refusal's JSON must stand alone.
-        if [ -e "$REGISTRY_PIN" ]; then build_new >&2; else build_new; fi
+        # npm prints on stdout, where the JSON of a refusal in Stage 3 must
+        # stand alone; the workspace may be pinned while this build runs.
+        build_new >&2
       fi
       publish_build "$BUILD"
       collect_builds

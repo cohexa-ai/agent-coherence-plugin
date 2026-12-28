@@ -38,7 +38,7 @@ import { fileURLToPath } from 'node:url';
 import { writeExecutable } from './executable_fixture.js';
 import { makeFifo, runCommandBounded } from './fifo_fixture.js';
 import { LOCK_MODULE_URL, holdPidFileLock, killAndWait } from './pid_lock_fixture.js';
-import { pinToPostgres } from './registry_pin_fixture.js';
+import { pinPathOf, pinToPostgres } from './registry_pin_fixture.js';
 import { pinnedWorkspaceRefusal, shimRefusal } from './shim_refusal_fixture.js';
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -815,6 +815,26 @@ test('the bootstrap starts no coordinator on a workspace pinned to Postgres, and
     assert.deepEqual(readdirSync(join(ws, '.coherence')).sort(), ['coordinator_backend', 'registry-backend.json', 'state.db']);
     assert.equal(readFileSync(join(ws, '.coherence', 'state.db'), 'utf8'), 'from before');
   } finally {
+    rmSync(root, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test('a workspace pinned while a start provisions is refused with nothing else on stdout', () => {
+  const root = makeStubRoot({ prebuiltDistJs: SHORT_LIVED_JS });
+  const { data, ws, cleanup } = makeDirs();
+  const stubBin = mkdtempSync(join(tmpdir(), 'provision-npmstub-'));
+  // What a first Postgres start does beside this one. Only on `npm install`:
+  // the stub is also run once, without arguments, as it is written.
+  const pin = `mkdir -p '${ws}/.coherence' && touch '${pinPathOf(ws)}'`;
+  writeExecutable(join(stubBin, 'npm'), `#!/usr/bin/env bash\necho "added 1 package"\n[ "$1" = install ] && ${pin}\nexit 0\n`);
+  try {
+    const r = runBootstrapIn(root, data, ws, stubBin);
+    killSpawned(r.stderr ?? '');
+    assert.match(r.stderr, /added 1 package/);
+    assert.deepEqual({ status: r.status, stdout: r.stdout }, { status: 0, stdout: pinnedWorkspaceRefusal().stdout }, r.stderr);
+  } finally {
+    rmSync(stubBin, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
     cleanup();
   }
