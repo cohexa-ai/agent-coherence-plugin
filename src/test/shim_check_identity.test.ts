@@ -4,7 +4,8 @@
  * bootstrap, which also runs on its own, checks its workspace's. Inline rather
  * than sourced, so a stub plugin root that copies one script still has its
  * check, and a missing file can neither skip the check nor refuse every start.
- * This pins the two copies to one check.
+ * This pins the two copies to one check, and likewise the two copies of the
+ * probe that tells whether a coordinator already serves the workspace.
  *
  * The hook client and the three CLI shims likewise carry, inline, the read of
  * the build published under CLAUDE_PLUGIN_DATA (#295), pinned the same way.
@@ -34,6 +35,14 @@ test('the .coherence check is the same in both SessionStart shims', () => {
   const dispatch = checkBlock('ensure-coordinator-dispatch');
   assert.equal(checkBlock('ensure-coordinator-node'), dispatch);
   assert.match(dispatch, /^refuse_coherence_dir\(\) \{/m);
+});
+
+test('both SessionStart shims tell a serving coordinator from none the same way', () => {
+  const probe = (script: string) => checkBlock(script, '# >>> pidfile-probe', '# <<< pidfile-probe');
+  const dispatch = probe('ensure-coordinator-dispatch');
+  assert.equal(probe('ensure-coordinator-node'), dispatch);
+  assert.match(dispatch, /^pidfile_lock_state\(\) \{/m);
+  assert.match(dispatch, /^serving_pid_in\(\) \{/m);
 });
 
 test('the hook client and the three CLI shims read the published build the same way (#295)', () => {

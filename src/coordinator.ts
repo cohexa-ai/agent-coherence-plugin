@@ -28,6 +28,7 @@ import { ensureSecret } from "./auth.js";
 import { checkCoherenceDir, coherenceDirRefusalMessage, EXIT_REFUSED } from "./coherence_dir.js";
 import { createServer, BIND_HOST } from "./server.js";
 import { ArtifactRegistry } from "./registry.js";
+import { registryPinRefusal } from "./registry_pin.js";
 import { PolicyRef } from "./policy.js";
 import { SessionRegistry } from "./sessions.js";
 import { readPackageVersion } from "./version.js";
@@ -103,6 +104,14 @@ async function main(): Promise<void> {
   if (pidLock.state === "contended") {
     // The pid tells a session's bootstrap that the coordinator it started lost.
     logInfo(`another coordinator holds ${workspace.pidFile}; exiting (pid=${process.pid})`);
+    return;
+  }
+  // Under the lock, and before the first write: a start that another
+  // coordinator beats gives way to it on a pinned workspace too.
+  const pinned = registryPinRefusal(workspace.coherenceDir);
+  if (pinned !== null) {
+    logInfo(pinned);
+    process.exitCode = EXIT_REFUSED;
     return;
   }
   if (pidLock.state === "unlocked") {
