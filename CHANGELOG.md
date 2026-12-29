@@ -6,9 +6,9 @@ Alpha — APIs and the `hooks.json` wire shape may change before `v1.0`.
 
 The canonical release-notes surface is [GitHub Releases](https://github.com/Cohexa-ai/agent-coherence-plugin/releases); this file mirrors that history in a structured format for operators who prefer a single browsable timeline.
 
-## [Unreleased]
+## [0.8.1] — 2026-12-29
 
-**The Node coordinator and the Node hook client read a committed policy file with the same bounds as the Python coordinator: a 64 KiB read cap, and a scan that refuses, before the file is loaded, a file nested too deep, one that aliases a list or mapping, one whose text is too long with each alias written out, and one that declares a `%TAG` directive.**
+**The Node coordinator and the Node hook client read a committed policy file with the same bounds as the Python coordinator: a 64 KiB read cap, and a scan that refuses, before the file is loaded, a file nested too deep, one that aliases a list or mapping, one whose text is too long with each alias written out, and one that declares a `%TAG` directive; and a session start no longer runs the Node coordinator on a workspace pinned to Postgres.**
 
 **Upgrade note:**
 
