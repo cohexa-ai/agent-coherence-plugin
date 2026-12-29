@@ -71,13 +71,20 @@ coherence_dir_problem() {
   done
   return 0
 }
-# Refuses the start when $1/.coherence breaks the rule: one line on stderr, and
-# one SessionStart JSON object on stdout, so the user (systemMessage) and the
-# model (additionalContext) both learn that this start started no coordinator.
-# The model is told only that: a coordinator already running for the workspace
-# still answers the hooks. The caller then exits 0, with nothing else on
-# stdout: Claude Code reads a hook's stdout as JSON only on exit 0, and shows a
-# failing hook's stderr to the user alone.
+# Says that this start starts no coordinator, because $1: one line on stderr,
+# and one SessionStart JSON object on stdout, so the user (systemMessage) and
+# the model (additionalContext) both learn it. How to go on, $2, goes to the
+# user alone. The model is told no more than that this start started none: a
+# coordinator already running for the workspace still answers the hooks. The
+# caller then exits 0, with nothing else on stdout: Claude Code reads a hook's
+# stdout as JSON only on exit 0, and shows a failing hook's stderr to the user
+# alone. Both texts go into the JSON as they are, so they hold no double quote,
+# backslash or control character.
+say_start_refused() {
+  echo "agent-coherence: not starting the coordinator: $1. $2" >&2
+  printf '{"systemMessage":"agent-coherence started no coordinator for this session: %s. %s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"agent-coherence did not start a coordinator at this session start, because %s. Hooks may still answer from a coordinator already running for this workspace: treat any warning or deny they give as real, and do not assume edits are coordinated otherwise. Tell the user."}}\n' "$1" "$2" "$1"
+}
+# Refuses the start when $1/.coherence breaks the rule.
 refuse_coherence_dir() {   # 0 = refused (JSON printed), 1 = go on
   local found status name why fix
   found="$(coherence_dir_problem "$1/.coherence")"; status=$?
@@ -96,8 +103,7 @@ refuse_coherence_dir() {   # 0 = refused (JSON printed), 1 = go on
     2) why="$name is not a directory"; fix="Move it aside, then start a new session." ;;
     *) why="$name is a FIFO, socket or device"; fix="Remove it, then start a new session." ;;
   esac
-  echo "agent-coherence: not starting the coordinator: $why. $fix" >&2
-  printf '{"systemMessage":"agent-coherence started no coordinator for this session: %s. %s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"agent-coherence did not start a coordinator at this session start, because %s. Hooks may still answer from a coordinator already running for this workspace: treat any warning or deny they give as real, and do not assume edits are coordinated otherwise. Tell the user."}}\n' "$why" "$fix" "$why"
+  say_start_refused "$why" "$fix"
   return 0
 }
 # <<< coherence-dir-check
@@ -114,6 +120,8 @@ if refuse_coherence_dir "$WORKSPACE"; then
   exit 0
 fi
 PIDFILE="${WORKSPACE}/.coherence/server.pid"
+# The library pins a workspace it has served from Postgres. See Stage 3.
+REGISTRY_PIN="${WORKSPACE}/.coherence/registry-backend.json"
 workspace_had_state_db=0
 if [ -f "${WORKSPACE}/.coherence/state.db" ]; then
   workspace_had_state_db=1
@@ -125,8 +133,13 @@ fi
 # store present this script runs only on an explicit `node` choice, so the
 # store is most likely the Node coordinator's — the hint must not prescribe
 # the switch there, or following it leaves the workspace with no coordinator.
+#
+# On a workspace pinned to Postgres the store does not matter: a Postgres start
+# does not open state.db, and only the Python coordinator can make one.
 python_backend_hint() {
-  if [ "$workspace_had_state_db" = "0" ]; then
+  if [ -e "$REGISTRY_PIN" ]; then
+    echo "agent-coherence: .coherence/registry-backend.json pins this workspace to Postgres, which no Node version of this backend serves; select the Python backend: echo python > '${WORKSPACE}/.coherence/coordinator_backend', and unset COHERENCE_COORDINATOR_BACKEND if it says node"
+  elif [ "$workspace_had_state_db" = "0" ]; then
     echo "agent-coherence: alternatively, select the Python backend: mkdir -p '${WORKSPACE}/.coherence' && echo python > '${WORKSPACE}/.coherence/coordinator_backend'"
   else
     echo "agent-coherence: ${WORKSPACE}/.coherence/state.db exists, so select the Python backend only if the Python coordinator created it: it refuses a store the Node coordinator created, and no tool converts one."
@@ -758,6 +771,11 @@ read_pointer
 if published_is_wanted; then
   BUILD="$published"
 else
+  # A provision that fails ends this start before Stage 3 can refuse it, and
+  # no retry gets a pinned workspace past that: say so first.
+  if [ -e "$REGISTRY_PIN" ] && [ "${AGENT_COHERENCE_PROVISION_ONLY:-}" != "1" ]; then
+    python_backend_hint >&2
+  fi
   acquire_provision_lock
   lock_status=$?
   case "$lock_status" in
@@ -773,7 +791,9 @@ else
       if ! BUILD="$(find_build "$BUILD_KEY.*")"; then
         # Provisions killed mid-build leave unfinished builds behind.
         collect_builds
-        build_new
+        # npm prints on stdout, where the JSON of a refusal in Stage 3 must
+        # stand alone; the workspace may be pinned while this build runs.
+        build_new >&2
       fi
       publish_build "$BUILD"
       collect_builds
@@ -799,6 +819,8 @@ if [ "${AGENT_COHERENCE_PROVISION_ONLY:-}" = "1" ]; then
   exit 0
 fi
 
+# >>> pidfile-probe: keep byte-identical in ensure-coordinator-dispatch
+# and ensure-coordinator-node; both set PIDFILE before they call it.
 # Whether a coordinator holds its lock on server.pid: held, free, or unknown
 # when no lock tool here can tell. A coordinator, Node or Python, holds an
 # exclusive flock on the file for its whole life, and the kernel drops it when
@@ -845,6 +867,7 @@ serving_pid_in() {
     printf '%s' "$pid"
   fi
 }
+# <<< pidfile-probe
 
 # Whether pid $1 is alive and, where ps can say, runs a coordinator: the pid
 # in a stale server.pid may since belong to any process.
@@ -929,6 +952,19 @@ if [ -f "$PIDFILE" ]; then
   else
     echo "agent-coherence: stale pid file (pid='${EXISTING_PID}' not running); spawning fresh" >&2
   fi
+fi
+
+# A workspace pinned to Postgres is not this coordinator's to serve: it keeps
+# its records in SQLite, where the Postgres registry never sees them. Only an
+# explicit `node` gets here with a pin: the operator's, or one a Node start
+# stamped below, before the workspace was pinned or, by an earlier plugin,
+# after. Asked only now, since a session a coordinator already serves needs none
+# started. The coordinator asks again under the workspace lock
+# (src/registry_pin.ts); this answer is the one that reaches the user.
+if [ -e "$REGISTRY_PIN" ]; then
+  say_start_refused "the Node backend is selected, but .coherence/registry-backend.json pins this workspace to Postgres, which only the Python backend serves" \
+    "Write python to .coherence/coordinator_backend at the root of the repository (of the main checkout, for a linked worktree), and unset COHERENCE_COORDINATOR_BACKEND if it says node. Then start a new session."
+  exit 0
 fi
 
 # Stage 4: spawn the coordinator in a session of its own (node's spawn with

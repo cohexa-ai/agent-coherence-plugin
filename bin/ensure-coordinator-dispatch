@@ -37,6 +37,10 @@
 #      step 2, before this guard. Without the stamp, the coordinator's own
 #      first boot (which creates state.db) would flip the workspace to the
 #      python default on the very next session.
+#      A workspace the library has served from Postgres is established too, but
+#      may have no state.db: `.coherence/registry-backend.json` pins it. The
+#      Node coordinator serves from SQLite only and refuses it, so it gets
+#      `python`.
 #   b. Runtime guard. The Node bootstrap needs `node` AND `npm` on PATH, and
 #      a Node major with a better-sqlite3 prebuilt (22/24/25 — on any other
 #      major `npm install` falls back to node-gyp, i.e. Python, violating the
@@ -47,6 +51,11 @@
 # Both guards apply to the DEFAULT only. An EXPLICIT `node` (env or file) is
 # honored verbatim — the operator's choice, and the backends surface their own
 # errors loudly.
+#
+# A pinned workspace on `python` needs the library's console script on PATH,
+# and nothing else can serve it. Without it, and with no coordinator serving
+# already, the start says so in SessionStart JSON: the Python bootstrap reports
+# it on stderr and exits 0, which Claude Code shows to no one.
 #
 # Workspace root mirrors the hook-client's resolution: git common-dir (linked
 # worktrees resolve to the parent repo) else toplevel. Not a git repo → no
@@ -109,13 +118,20 @@ coherence_dir_problem() {
   done
   return 0
 }
-# Refuses the start when $1/.coherence breaks the rule: one line on stderr, and
-# one SessionStart JSON object on stdout, so the user (systemMessage) and the
-# model (additionalContext) both learn that this start started no coordinator.
-# The model is told only that: a coordinator already running for the workspace
-# still answers the hooks. The caller then exits 0, with nothing else on
-# stdout: Claude Code reads a hook's stdout as JSON only on exit 0, and shows a
-# failing hook's stderr to the user alone.
+# Says that this start starts no coordinator, because $1: one line on stderr,
+# and one SessionStart JSON object on stdout, so the user (systemMessage) and
+# the model (additionalContext) both learn it. How to go on, $2, goes to the
+# user alone. The model is told no more than that this start started none: a
+# coordinator already running for the workspace still answers the hooks. The
+# caller then exits 0, with nothing else on stdout: Claude Code reads a hook's
+# stdout as JSON only on exit 0, and shows a failing hook's stderr to the user
+# alone. Both texts go into the JSON as they are, so they hold no double quote,
+# backslash or control character.
+say_start_refused() {
+  echo "agent-coherence: not starting the coordinator: $1. $2" >&2
+  printf '{"systemMessage":"agent-coherence started no coordinator for this session: %s. %s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"agent-coherence did not start a coordinator at this session start, because %s. Hooks may still answer from a coordinator already running for this workspace: treat any warning or deny they give as real, and do not assume edits are coordinated otherwise. Tell the user."}}\n' "$1" "$2" "$1"
+}
+# Refuses the start when $1/.coherence breaks the rule.
 refuse_coherence_dir() {   # 0 = refused (JSON printed), 1 = go on
   local found status name why fix
   found="$(coherence_dir_problem "$1/.coherence")"; status=$?
@@ -134,11 +150,76 @@ refuse_coherence_dir() {   # 0 = refused (JSON printed), 1 = go on
     2) why="$name is not a directory"; fix="Move it aside, then start a new session." ;;
     *) why="$name is a FIFO, socket or device"; fix="Remove it, then start a new session." ;;
   esac
-  echo "agent-coherence: not starting the coordinator: $why. $fix" >&2
-  printf '{"systemMessage":"agent-coherence started no coordinator for this session: %s. %s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"agent-coherence did not start a coordinator at this session start, because %s. Hooks may still answer from a coordinator already running for this workspace: treat any warning or deny they give as real, and do not assume edits are coordinated otherwise. Tell the user."}}\n' "$why" "$fix" "$why"
+  say_start_refused "$why" "$fix"
   return 0
 }
 # <<< coherence-dir-check
+
+# >>> pidfile-probe: keep byte-identical in ensure-coordinator-dispatch
+# and ensure-coordinator-node; both set PIDFILE before they call it.
+# Whether a coordinator holds its lock on server.pid: held, free, or unknown
+# when no lock tool here can tell. A coordinator, Node or Python, holds an
+# exclusive flock on the file for its whole life, and the kernel drops it when
+# the coordinator dies (#217). Each probe takes the lock for an instant, shared
+# where it can, as the Python coordinator's own probe does, so two probes do
+# not read each other as a coordinator; a coordinator starting at that moment
+# retries.
+pidfile_lock_state() {
+  local status
+  # No file, no holder; and flock(1) would create one.
+  [ -f "$PIDFILE" ] || { echo free; return; }
+  # perl first: it alone tells a held lock (1) from a file system that cannot
+  # lock (3), where BusyBox flock(1) exits 1 for both.
+  if command -v perl >/dev/null 2>&1; then
+    perl -MFcntl=:flock -e 'open(my $fh, "<", $ARGV[0]) or exit 2; exit 0 if flock($fh, LOCK_SH | LOCK_NB); exit($!{EWOULDBLOCK} ? 1 : 3)' "$PIDFILE" 2>/dev/null
+    status=$?
+    case "$status" in 0) echo free; return ;; 1) echo held; return ;; 3) echo unknown; return ;; esac
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    flock -s -n "$PIDFILE" true 2>/dev/null
+    status=$?
+    case "$status" in 0) echo free; return ;; 1) echo held; return ;; esac
+  fi
+  case "${OSTYPE:-}" in
+    darwin*)
+      # Exclusive only. -k: without it lockf deletes the file once the
+      # command has run.
+      lockf -k -n -s -t 0 "$PIDFILE" true 2>/dev/null
+      status=$?
+      case "$status" in 0) echo free; return ;; 75) echo held; return ;; esac
+      ;;
+  esac
+  echo unknown
+}
+
+# The pid a server.pid content ($1) publishes as serving: line 1 when line 2
+# holds a port and that pid is alive; nothing otherwise. A coordinator that is
+# starting has not written its port yet, and one that is stopping has removed it.
+serving_pid_in() {
+  local pid port
+  pid="$(printf '%s\n' "$1" | sed -n 1p)"
+  port="$(printf '%s\n' "$1" | sed -n 2p)"
+  if [ -n "$pid" ] && [ -n "$port" ] && kill -0 "$pid" 2>/dev/null; then
+    printf '%s' "$pid"
+  fi
+}
+# <<< pidfile-probe
+
+# Whether a coordinator serves the workspace at $root. Cannot tell counts as no:
+# the caller then says that this start started none, which holds either way.
+coordinator_serves_root() {
+  PIDFILE="$root/.coherence/server.pid"
+  [ "$(pidfile_lock_state)" = "held" ] && [ -n "$(serving_pid_in "$(cat "$PIDFILE" 2>/dev/null)")" ]
+}
+
+# Whether this start can only leave the workspace at $root without a
+# coordinator: it is pinned to Postgres, which only the library's coordinator
+# serves, the library is not on PATH, and no coordinator serves it already.
+pinned_without_library() {
+  [ -n "$root" ] && [ -e "$root/.coherence/registry-backend.json" ] || return 1
+  command -v agent-coherence-coordinator >/dev/null 2>&1 && return 1
+  ! coordinator_serves_root
+}
 
 # bin/hook-client runs the Node hook client under CLAUDE_PLUGIN_DATA whenever
 # the plugin root ships no dist/ of its own (a marketplace install), and only
@@ -184,9 +265,10 @@ if [ -z "$backend" ]; then
 
   # No explicit selection → the guarded default (see header).
   if [ -z "$backend" ]; then
-    if [ -n "$root" ] && [ -f "$root/.coherence/state.db" ]; then
+    if [ -n "$root" ] && { [ -f "$root/.coherence/state.db" ] || [ -e "$root/.coherence/registry-backend.json" ]; }; then
       # (a) Established workspace: its store may be Python-owned, and the Node
-      # coordinator fails closed on a foreign ledger. Keep the old default.
+      # coordinator fails closed on a foreign ledger. Keep the old default. One
+      # pinned to Postgres may have no state.db, and only Python can serve it.
       # (Node-born stores never reach this arm — the Node bootstrap's
       # first-provision stamp resolves them explicitly at the file step.)
       backend="python"
@@ -224,8 +306,14 @@ case "$backend" in
     # python (explicit or default) — the existing bootstrap, then a refresh of
     # the Node hook client an earlier session installed. The Python start goes
     # first, so a refresh that outruns the hook's time box cannot cost it.
-    "$self_dir/ensure-coordinator"
-    python_bootstrap_status=$?
+    if pinned_without_library; then
+      say_start_refused ".coherence/registry-backend.json pins this workspace to Postgres, which only the Python backend serves, and agent-coherence-coordinator is not on PATH" \
+        "Start Claude Code where the agent-coherence library is on PATH, for example with its virtual environment active, and with CCS_REGISTRY_URL and CCS_REGISTRY_SCHEMA set. To install the library with the Postgres driver, run pip install 'agent-coherence[coherent-row]'."
+      python_bootstrap_status=0
+    else
+      "$self_dir/ensure-coordinator"
+      python_bootstrap_status=$?
+    fi
     refresh_installed_hook_client
     exit "$python_bootstrap_status"
     ;;

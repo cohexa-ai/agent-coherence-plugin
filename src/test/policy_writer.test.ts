@@ -588,7 +588,7 @@ test("TrackedArtifactPolicy: a non-string entry with an uncallable toString is r
     seedPolicy(root, { "tracked.yaml": '- {toString: 1}\n- "data/**"\n' });
     const policy = TrackedArtifactPolicy.load(root);
     assert.deepEqual(policy.rejectedPatterns, [
-      { pattern: "<dict>", reason: "non-string pattern (object)" },
+      { pattern: "<dict>", reason: "non-string pattern (dict)" },
     ]);
     assert.equal(policy.summary().user_added_pattern_count, 1);
     const ref = PolicyRef.load(root);
@@ -599,45 +599,37 @@ test("TrackedArtifactPolicy: a non-string entry with an uncallable toString is r
   }
 });
 
-test("TrackedArtifactPolicy: a nested-alias entry is rejected without expanding its aliases", () => {
-  // Eight levels of nine aliases: String() of this entry builds ~194M
-  // characters (one level more exceeds V8's string limit and throws).
-  const anchors = "abcdefgh".split("");
-  const levels = anchors.map((name, i) => {
-    const members = i === 0 ? Array(9).fill("lol") : Array(9).fill(`*${anchors[i - 1]}`);
-    return `&${name} [${members.join(",")}]`;
-  });
+test("TrackedArtifactPolicy: a file whose entry aliases a list loads as no entries, nothing built from it", () => {
   const { root, cleanup } = makeRoot();
   try {
-    seedPolicy(root, { "tracked.yaml": `- [${levels.join(", ")}]\n` });
-    const start = performance.now();
+    seedPolicy(root, { "tracked.yaml": '- &a [lol]\n- [*a, *a]\n- "data/**"\n' });
     const policy = TrackedArtifactPolicy.load(root);
-    assert.ok(performance.now() - start < 250, `${(performance.now() - start).toFixed(0)} ms`);
     assert.deepEqual(policy.rejectedPatterns, [
-      { pattern: "<list>", reason: "non-string pattern (object)" },
+      { pattern: ".coherence/tracked.yaml", reason: "not valid YAML, so the file loads as no entries" },
     ]);
+    assert.equal(policy.summary().user_added_pattern_count, 0);
   } finally {
     cleanup();
   }
 });
 
-test("TrackedArtifactPolicy: names a non-string entry by its value or Python type name", () => {
-  const cases: Array<[string, string, string]> = [
-    ["42", "42", "number"],
-    ["true", "true", "boolean"],
-    ["~", "null", "object"],
-    ["[a, b]", "<list>", "object"],
-    ["{a: 1}", "<dict>", "object"],
-    ["2026-01-01", "<date>", "object"],
-    ["!!binary aGVsbG8=", "<bytes>", "object"],
+test("TrackedArtifactPolicy: names a non-string entry by its Python type name", () => {
+  const cases: Array<[string, string]> = [
+    ["42", "int"],
+    ["true", "bool"],
+    ["~", "NoneType"],
+    ["[a, b]", "list"],
+    ["{a: 1}", "dict"],
+    ["2026-01-01", "date"],
+    ["!!binary aGVsbG8=", "bytes"],
   ];
-  for (const [entry, pattern, type] of cases) {
+  for (const [entry, type] of cases) {
     const { root, cleanup } = makeRoot();
     try {
       seedPolicy(root, { "tracked.yaml": `- ${entry}\n` });
       assert.deepEqual(
         TrackedArtifactPolicy.load(root).rejectedPatterns,
-        [{ pattern, reason: `non-string pattern (${type})` }],
+        [{ pattern: `<${type}>`, reason: `non-string pattern (${type})` }],
         entry,
       );
     } finally {

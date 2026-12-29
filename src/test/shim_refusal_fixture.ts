@@ -1,8 +1,8 @@
 /**
- * What a SessionStart shim answers when its `.coherence` check refuses the
- * start: exit 0, one line on stderr, and one SessionStart JSON object on
- * stdout, so both the user and the model learn that this start started no
- * coordinator.
+ * What a SessionStart shim answers when it refuses the start, for what is in
+ * `.coherence` or for a workspace pinned to Postgres: exit 0, one line on
+ * stderr, and one SessionStart JSON object on stdout, so both the user and the
+ * model learn that this start started no coordinator.
  *
  * The texts are the shims' own, written out here so a test pins them byte for
  * byte: the JSON must be the whole of stdout, or Claude Code reads it as plain
@@ -52,8 +52,31 @@ export interface ShimAnswer {
  * `.coherence/<entry>` with every byte outside `A-Za-z0-9._/-` shown as `?`.
  */
 export function shimRefusal(name: string, kind: ShimRefusalKind): ShimAnswer {
-  const why = `${name} ${REASONS[kind].what}`;
-  const fix = fixFor(name, kind);
+  return startRefused(`${name} ${REASONS[kind].what}`, fixFor(name, kind));
+}
+
+/** The answer of a start with `node` selected on a workspace pinned to Postgres. */
+export function pinnedWorkspaceRefusal(): ShimAnswer {
+  return startRefused(
+    'the Node backend is selected, but .coherence/registry-backend.json pins this workspace to Postgres, ' +
+      'which only the Python backend serves',
+    'Write python to .coherence/coordinator_backend at the root of the repository (of the main checkout, ' +
+      'for a linked worktree), and unset COHERENCE_COORDINATOR_BACKEND if it says node. Then start a new session.'
+  );
+}
+
+/** The answer of a start on a pinned workspace where the library's console script is not on PATH. */
+export function pinnedWithoutLibraryRefusal(): ShimAnswer {
+  return startRefused(
+    '.coherence/registry-backend.json pins this workspace to Postgres, which only the Python backend serves, ' +
+      'and agent-coherence-coordinator is not on PATH',
+    'Start Claude Code where the agent-coherence library is on PATH, for example with its virtual environment ' +
+      'active, and with CCS_REGISTRY_URL and CCS_REGISTRY_SCHEMA set. To install the library with the Postgres ' +
+      "driver, run pip install 'agent-coherence[coherent-row]'."
+  );
+}
+
+function startRefused(why: string, fix: string): ShimAnswer {
   const answer = {
     systemMessage: `agent-coherence started no coordinator for this session: ${why}. ${fix}`,
     hookSpecificOutput: {

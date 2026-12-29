@@ -689,6 +689,27 @@ for (const [label, { setting, file, sub }] of NOT_OPTED_IN) {
   }
 }
 
+/** strict_mode.yaml listing the strict file, then a 1024-character scalar and `aliases` aliases of it. */
+const strictWithAliases = (aliases: number): string =>
+  `- "${STRICT_FILE}"\n- &s "${'x'.repeat(1024)}"\n` + '- *s\n'.repeat(aliases);
+
+// The hook client reads strict_mode.yaml with the coordinator's bounds: a file
+// past one loads as no entries for both, so no path in it is strict here.
+for (const shape of SHAPES) {
+  it(`a pre-edit of a path listed in a strict_mode.yaml past the text bound, against a closed port, prints {} as today [${shape}]`, async (t) => {
+    const ws = strictWorkspace(t);
+    pointAt(ws, shape, await closedPort());
+    writeFileSync(join(ws.coherenceDir, 'strict_mode.yaml'), strictWithAliases(62));
+    assertStdout(await runHook(ws, editCc(ws, CALLER)), unavailableDeny(), 'within the bound');
+
+    writeFileSync(join(ws.coherenceDir, 'strict_mode.yaml'), strictWithAliases(64));
+    const run = await runHook(ws, editCc(ws, CALLER));
+    assert.equal(run.status, 0);
+    assert.equal(run.stdout, '{}\n');
+    assert.equal(run.stderr, '');
+  });
+}
+
 // ------------------------------------------------------------ against this repository's Node coordinator
 
 interface Relayed {

@@ -38,7 +38,8 @@ import { fileURLToPath } from 'node:url';
 import { writeExecutable } from './executable_fixture.js';
 import { makeFifo, runCommandBounded } from './fifo_fixture.js';
 import { LOCK_MODULE_URL, holdPidFileLock, killAndWait } from './pid_lock_fixture.js';
-import { shimRefusal } from './shim_refusal_fixture.js';
+import { pinPathOf, pinToPostgres } from './registry_pin_fixture.js';
+import { pinnedWorkspaceRefusal, shimRefusal } from './shim_refusal_fixture.js';
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -145,6 +146,8 @@ function runBootstrap(root: string, data: string, ws: string) {
     timeout: 120000,
     env: {
       ...process.env,
+      // Read ahead of the directory: a value from the shell running the tests would name its workspace.
+      AGENT_COHERENCE_WORKSPACE: undefined,
       CLAUDE_PLUGIN_ROOT: root,
       CLAUDE_PLUGIN_DATA: data,
     } as NodeJS.ProcessEnv,
@@ -789,6 +792,87 @@ test('the bootstrap refuses a linked server.pid, coordinator_backend, state.db o
   }
 });
 
+// --- a workspace pinned to Postgres ------------------------------------------
+
+test('the bootstrap starts no coordinator on a workspace pinned to Postgres, and says how to go on', () => {
+  const root = makeStubRoot({ srcCoordinatorTs: HEALTHY_COORDINATOR_TS, withTsc: true });
+  const { data, ws, cleanup } = makeDirs();
+  try {
+    // Pinned after a Node session: its store and the backend it stamped are still there.
+    pinToPostgres(ws);
+    writeFileSync(join(ws, '.coherence', 'coordinator_backend'), 'node\n');
+    writeFileSync(join(ws, '.coherence', 'state.db'), 'from before');
+    const refusal = pinnedWorkspaceRefusal();
+    // The first start provisions, and npm prints: only JSON that is the whole
+    // of stdout reaches the user.
+    for (const start of ['provisioning', 'provisioned']) {
+      const r = runBootstrap(root, data, ws);
+      killSpawned(r.stderr ?? '');
+      assert.deepEqual({ status: r.status, stdout: r.stdout }, { status: 0, stdout: refusal.stdout }, `${start}:\n${r.stderr}`);
+      assert.ok(r.stderr.endsWith(refusal.stderr), `${start}:\n${r.stderr}`);
+      assert.equal(/installing Node deps/.test(r.stderr), start === 'provisioning');
+    }
+    assert.deepEqual(readdirSync(join(ws, '.coherence')).sort(), ['coordinator_backend', 'registry-backend.json', 'state.db']);
+    assert.equal(readFileSync(join(ws, '.coherence', 'state.db'), 'utf8'), 'from before');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test('a workspace pinned while a start provisions is refused with nothing else on stdout', () => {
+  const root = makeStubRoot({ prebuiltDistJs: SHORT_LIVED_JS });
+  const { data, ws, cleanup } = makeDirs();
+  const stubBin = mkdtempSync(join(tmpdir(), 'provision-npmstub-'));
+  // What a first Postgres start does beside this one. Only on `npm install`:
+  // the stub is also run once, without arguments, as it is written.
+  const pin = `mkdir -p '${ws}/.coherence' && touch '${pinPathOf(ws)}'`;
+  writeExecutable(join(stubBin, 'npm'), `#!/usr/bin/env bash\necho "added 1 package"\n[ "$1" = install ] && ${pin}\nexit 0\n`);
+  try {
+    const r = runBootstrapIn(root, data, ws, stubBin);
+    killSpawned(r.stderr ?? '');
+    assert.match(r.stderr, /added 1 package/);
+    assert.deepEqual({ status: r.status, stdout: r.stdout }, { status: 0, stdout: pinnedWorkspaceRefusal().stdout }, r.stderr);
+  } finally {
+    rmSync(stubBin, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test('a pinned workspace a coordinator already serves is not refused', async () => {
+  const root = makeStubRoot({ prebuiltDistJs: SHORT_LIVED_JS });
+  const { data, ws, cleanup } = makeDirs();
+  pinToPostgres(ws);
+  // No backend line: a Python coordinator, the one that may serve here.
+  const holder = await holdPidFileLock(join(ws, '.coherence', 'server.pid'), { publish: 'PID\n4242\n' });
+  try {
+    const r = runBootstrap(root, data, ws);
+    killSpawned(r.stderr ?? '');
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, new RegExp(`coordinator already running \\(pid=${holder.pid}\\)`));
+    assert.doesNotMatch(r.stdout + r.stderr, /systemMessage|not starting the coordinator/);
+  } finally {
+    await killAndWait(holder);
+    rmSync(root, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test('PROVISION ONLY: a pinned workspace still gets its hook client refreshed', () => {
+  // A Python-backend session start runs this for its hooks; it starts no coordinator to refuse.
+  const { root, data, ws, cleanup } = stalePluginData(HEALTHY_COORDINATOR_TS);
+  try {
+    pinToPostgres(ws);
+    const r = provisionOnly(root, data, ws);
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout + r.stderr, /registry-backend\.json/);
+    assert.match(readFileSync(join(publishedDir(data), 'dist', 'hook_client.js'), 'utf8'), /BUILT_BY_THIS_PACKAGE/);
+  } finally {
+    cleanup();
+  }
+});
+
 /**
  * A coordinator that serves at once and goes away on its own. With `linkTarget`
  * it first plants a link to it at coordinator_backend: after the start check,
@@ -1152,7 +1236,7 @@ function stubNpmScript(npmOutput: string, exitCode = 1): string {
   );
 }
 
-function runBootstrapWithFailingNpm(root: string, data: string, ws: string, npmOutput: string) {
+function runBootstrapWithFailingNpm(root: string, data: string, ws: string, npmOutput: string, env: NodeJS.ProcessEnv = {}) {
   const stubBin = mkdtempSync(join(tmpdir(), 'provision-npmstub-'));
   writeExecutable(join(stubBin, 'npm'), stubNpmScript(npmOutput));
   try {
@@ -1163,8 +1247,10 @@ function runBootstrapWithFailingNpm(root: string, data: string, ws: string, npmO
       env: {
         ...process.env,
         PATH: `${stubBin}:${process.env.PATH ?? ''}`,
+        AGENT_COHERENCE_WORKSPACE: undefined,
         CLAUDE_PLUGIN_ROOT: root,
         CLAUDE_PLUGIN_DATA: data,
+        ...env,
       } as NodeJS.ProcessEnv,
     });
   } finally {
@@ -1430,6 +1516,25 @@ test('npm-failure hint DISCRIMINATES a fetch flake from a missing prebuilt', () 
   }
 });
 
+test('a failed install on a pinned workspace names the pin, which no retry gets past', () => {
+  const root = makeStubRoot({});
+  const { data, ws, cleanup } = makeDirs();
+  try {
+    pinToPostgres(ws);
+    const failed = runBootstrapWithFailingNpm(root, data, ws, GYP_TAIL);
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.match(failed.stderr, /npm install failed/);
+    assert.match(failed.stderr, /registry-backend\.json pins this workspace to Postgres.*select the Python backend/);
+    // A Python-backend start that only refreshes the hook client has made that choice.
+    const refresh = runBootstrapWithFailingNpm(root, data, ws, GYP_TAIL, { AGENT_COHERENCE_PROVISION_ONLY: '1' });
+    assert.match(refresh.stderr, /npm install failed/);
+    assert.doesNotMatch(refresh.stderr, /registry-backend\.json/);
+  } finally {
+    cleanup();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // --- Python-backend hint: offered only while the workspace has no store -----
 //
 // Both refusals used to print `echo python > .coherence/coordinator_backend`
@@ -1495,6 +1600,36 @@ test('STAGE 0: an unsupported Node major offers the Python backend only when the
   }
 });
 
+test('STAGE 0: on a workspace pinned to Postgres the hint selects the Python backend, state.db or not', () => {
+  // A Postgres start does not open state.db, and no Node version can serve the workspace.
+  for (const hadStore of [false, true]) {
+    const root = makeStubRoot({});
+    const { data, ws, cleanup } = makeDirs();
+    const stubBin = mkdtempSync(join(tmpdir(), 'provision-nodestub-'));
+    writeExecutable(join(stubBin, 'node'), '#!/usr/bin/env bash\necho v23.11.0\n');
+    try {
+      pinToPostgres(ws);
+      if (hadStore) writeFileSync(join(ws, '.coherence', 'state.db'), '');
+      const r = runBootstrapIn(root, data, ws, stubBin);
+      assert.equal(r.status, 1, `expected the stage-0 refusal:\n${r.stderr}`);
+      assert.ok(
+        r.stderr.includes(
+          'agent-coherence: .coherence/registry-backend.json pins this workspace to Postgres, which no Node version ' +
+            `of this backend serves; select the Python backend: echo python > '${ws}/.coherence/coordinator_backend', ` +
+            'and unset COHERENCE_COORDINATOR_BACKEND if it says node\n',
+        ),
+        `hadStore=${hadStore}:\n${r.stderr}`,
+      );
+      assert.doesNotMatch(r.stderr, STORE_PRESENT_HINT);
+      assert.doesNotMatch(r.stderr, /alternatively/);
+    } finally {
+      rmSync(stubBin, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+      cleanup();
+    }
+  }
+});
+
 test('a build that emits no coordinator.js offers the Python backend only when the workspace has no store', () => {
   for (const hadStore of [false, true]) {
     const root = makeStubRoot({ srcCoordinatorTs: HEALTHY_COORDINATOR_TS, withTsc: true });
@@ -1546,6 +1681,7 @@ function provisionOnly(root: string, data: string, ws: string) {
       CLAUDE_PLUGIN_ROOT: root,
       CLAUDE_PLUGIN_DATA: data,
       AGENT_COHERENCE_PROVISION_ONLY: '1',
+      AGENT_COHERENCE_WORKSPACE: undefined,
     } as NodeJS.ProcessEnv,
   });
 }

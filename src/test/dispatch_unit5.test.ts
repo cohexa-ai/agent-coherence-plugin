@@ -15,7 +15,9 @@ import { fileURLToPath } from "node:url";
 import { findCoordinatorRoot } from "../hook_client_transport.js";
 import { writeExecutable } from "./executable_fixture.js";
 import { makeFifo, runCommandBounded } from "./fifo_fixture.js";
-import { shimRefusal, type ShimRefusalKind } from "./shim_refusal_fixture.js";
+import { holdPidFileLock, killAndWait } from "./pid_lock_fixture.js";
+import { pinPathOf, pinToPostgres } from "./registry_pin_fixture.js";
+import { pinnedWithoutLibraryRefusal, shimRefusal, type ShimRefusalKind } from "./shim_refusal_fixture.js";
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -65,6 +67,14 @@ function makeRuntimeStubPath(nodeMajor: number): string {
   writeExecutable(join(stubBin, "npm"), `#!/bin/sh\nexit 0\n`);
   return `${stubBin}:/usr/bin:/bin`;
 }
+
+/** A PATH entry with the library's console script, which the dispatcher only looks for. */
+const LIBRARY_BIN = ((): string => {
+  const bin = join(STUBS, "library-bin");
+  mkdirSync(bin);
+  writeExecutable(join(bin, "agent-coherence-coordinator"), "#!/bin/sh\nexit 0\n");
+  return bin;
+})();
 
 /** A Node with a better-sqlite3 prebuilt (24), and one without (23). */
 const NODE_24_PATH = makeRuntimeStubPath(24);
@@ -116,6 +126,93 @@ test("dispatcher: GUARD (a) is default-only — an EXPLICIT node on an establish
     // Operator's explicit choice wins over the conservative default.
     const r = runDispatch(STUB_ROOT, ws, {});
     assert.equal(r.stdout.trim(), "NODE-BOOTSTRAP");
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("dispatcher: GUARD (a) — a workspace pinned to Postgres selects Python, though it has no state.db", () => {
+  // A Postgres registry opens no state.db, so the workspace looked fresh and
+  // got the Node coordinator, which serves from SQLite only.
+  const base = mkdtempSync(join(tmpdir(), "dispatch5-pinned-"));
+  const plant: Record<string, (ws: string) => void> = {
+    "the library's pin": pinToPostgres,
+    // The library refuses a pin it cannot read, so this is no fresh workspace either.
+    "an empty pin": (ws) => writeFileSync(join(coherenceDirIn(ws), "registry-backend.json"), ""),
+    "a directory at the pin's name": (ws) => mkdirSync(join(coherenceDirIn(ws), "registry-backend.json")),
+    "no pin": coherenceDirIn,
+  };
+  try {
+    const seen = Object.entries(plant).map(([what, put], i) => {
+      const ws = join(base, String(i));
+      mkdirSync(ws);
+      spawnSync("git", ["init", "-q"], { cwd: ws });
+      put(ws);
+      return [what, runDispatch(STUB_ROOT, ws, { PATH: `${LIBRARY_BIN}:${NODE_24_PATH}` }).stdout.trim()];
+    });
+    assert.deepEqual(Object.fromEntries(seen), {
+      "the library's pin": "PYTHON-BOOTSTRAP",
+      "an empty pin": "PYTHON-BOOTSTRAP",
+      "a directory at the pin's name": "PYTHON-BOOTSTRAP",
+      "no pin": "NODE-BOOTSTRAP",
+    });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("dispatcher: a pinned workspace without the library on PATH is told so, not left without a coordinator in silence", () => {
+  // The Python bootstrap says this on stderr and exits 0, which Claude Code
+  // shows to no one, and a pinned workspace has no other backend to fall to.
+  const ws = mkdtempSync(join(tmpdir(), "dispatch5-ws-"));
+  try {
+    spawnSync("git", ["init", "-q"], { cwd: ws });
+    pinToPostgres(ws);
+    for (const selected of [{}, { COHERENCE_COORDINATOR_BACKEND: "python" }]) {
+      const { status, stdout, stderr } = runDispatch(STUB_ROOT, ws, { PATH: NODE_24_PATH, ...selected });
+      assert.deepEqual({ status, stdout, stderr }, pinnedWithoutLibraryRefusal());
+    }
+    // Only a pinned one: any other goes to the Python bootstrap, as before.
+    rmSync(pinPathOf(ws));
+    const unpinned = runDispatch(STUB_ROOT, ws, { PATH: NODE_24_PATH, COHERENCE_COORDINATOR_BACKEND: "python" });
+    assert.equal(unpinned.stdout, "PYTHON-BOOTSTRAP\n");
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("dispatcher: a pinned workspace a coordinator already serves is not refused for a missing library", async () => {
+  // Its hooks are answered, so this start has nothing to tell the user.
+  const ws = mkdtempSync(join(tmpdir(), "dispatch5-ws-"));
+  spawnSync("git", ["init", "-q"], { cwd: ws });
+  pinToPostgres(ws);
+  const pidFile = join(ws, ".coherence", "server.pid");
+  const start = () => runDispatch(STUB_ROOT, ws, { PATH: NODE_24_PATH });
+  const holder = await holdPidFileLock(pidFile, { publish: "PID\n4242\n" });
+  try {
+    assert.equal(start().stdout, "PYTHON-BOOTSTRAP\n");
+  } finally {
+    await killAndWait(holder);
+  }
+  try {
+    // A file that names a live process holding no lock is a stale one.
+    writeFileSync(pidFile, `${process.pid}\n4242\n`);
+    assert.equal(start().stdout, pinnedWithoutLibraryRefusal().stdout);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("dispatcher: an EXPLICIT node on a pinned workspace reaches the Node bootstrap, which refuses it", () => {
+  const ws = mkdtempSync(join(tmpdir(), "dispatch5-ws-"));
+  try {
+    spawnSync("git", ["init", "-q"], { cwd: ws });
+    pinToPostgres(ws);
+    const env = runDispatch(STUB_ROOT, ws, { COHERENCE_COORDINATOR_BACKEND: "node" });
+    assert.equal(env.stdout.trim(), "NODE-BOOTSTRAP");
+    // Also what a Node start stamps, before the workspace is pinned.
+    writeFileSync(join(ws, ".coherence", "coordinator_backend"), "node\n", "utf8");
+    assert.equal(runDispatch(STUB_ROOT, ws, {}).stdout.trim(), "NODE-BOOTSTRAP");
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }
@@ -579,6 +676,8 @@ interface InstalledClientCase {
   installed: boolean;
   /** That client is a build published through CLAUDE_PLUGIN_DATA/current (#295), not PLUGIN_DATA/dist. */
   published?: boolean;
+  /** The workspace is pinned to Postgres; PATH then has to name the library's console script. */
+  pinned?: boolean;
   path?: string;
   /** The plugin root ships its own dist/ (a dev checkout), which the shim runs first. */
   rootDist?: boolean;
@@ -599,6 +698,7 @@ function dispatchEstablished(c: InstalledClientCase) {
     spawnSync("git", ["init", "-q"], { cwd: ws });
     mkdirSync(join(ws, ".coherence"), { recursive: true });
     writeFileSync(join(ws, ".coherence", "state.db"), "", "utf8");
+    if (c.pinned) pinToPostgres(ws);
     if (c.installed && c.published) {
       mkdirSync(join(data, "builds", "k.aaaaaa", "dist"), { recursive: true });
       writeFileSync(join(data, "builds", "k.aaaaaa", "dist", "hook_client.js"), "");
@@ -649,6 +749,14 @@ test("dispatcher: a Python-backend start installs no Node hook client where none
 test("dispatcher: no refresh where the Node runtime cannot provision, or the plugin root ships its own client", () => {
   assert.equal(dispatchEstablished({ installed: true, path: NODE_23_PATH }).ran, "PYTHON\n");
   assert.equal(dispatchEstablished({ installed: true, rootDist: true }).ran, "PYTHON\n");
+});
+
+test("dispatcher: a pinned workspace without the library on PATH still gets its Node hook client refreshed", () => {
+  const { ran, ...answer } = dispatchEstablished({ installed: true, pinned: true });
+  assert.equal(ran, "NODE provision-only=1\n");
+  // The refresh prints on stderr, so the JSON stays the whole of stdout.
+  const refusal = pinnedWithoutLibraryRefusal();
+  assert.deepEqual(answer, { ...refusal, stderr: `${refusal.stderr}NODE-BOOTSTRAP-STDOUT\n` });
 });
 
 test("dispatcher: a refresh that fails leaves the Python start's status and stdout, and says so on stderr", () => {
