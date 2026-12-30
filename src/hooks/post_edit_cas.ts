@@ -18,6 +18,10 @@
  *
  * `caller_in_transient_state` and `stale_read_generation` are structurally
  * unreachable on Node (see registry.commitCas docs).
+ *
+ * `epoch_token`, the coordinator epoch a client may name in its commit, is
+ * known here and not read: this coordinator hands out no such number, so it has
+ * nothing to compare one with. The answer is the one the commit gets without it.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { CoherenceError } from "../coherence_error.js";
@@ -41,6 +45,7 @@ interface PostEditCasBody {
   content_hash?: unknown;
   expected_version?: unknown;
   name_kind?: unknown;
+  epoch_token?: unknown;
 }
 
 export async function handlePostEditCas(
