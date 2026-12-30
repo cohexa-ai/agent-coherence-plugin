@@ -195,6 +195,14 @@ export interface Artifact {
 }
 
 /**
+ * Why a compare-and-swap lost, in the words of Python's `ConflictDetail.reason`.
+ * `epoch_stale` and `epoch_required` are about the coordinator epoch a commit
+ * names. They are here so both coordinators use one vocabulary: `commitCas`
+ * returns neither (see its parity notes).
+ */
+export type CasConflictReason = "version_mismatch" | "other_holder" | "epoch_stale" | "epoch_required";
+
+/**
  * Typed CAS result — Node mirror of Python's `ConflictDetail` / `CasCorruption`
  * / WIN-tuple discrimination (core/types.py). Returned (never thrown) so the
  * route layer maps each outcome to its exact Python wire body:
@@ -208,7 +216,7 @@ export type CasOutcome =
   | { kind: "win"; artifact: Artifact; invalidatedPeers: string[] }
   | {
       kind: "conflict";
-      reason: "version_mismatch" | "other_holder";
+      reason: CasConflictReason;
       currentVersion: number;
     }
   | { kind: "corruption"; currentVersion: number };
@@ -1090,6 +1098,8 @@ export class ArtifactRegistry {
    *   foreign-Python-ledger markers that the cross-runtime migration guard
    *   fails closed on (migrations.ts), so a fence claim can never be present
    *   in a Node-owned state.db.
+   * - `epoch_stale` and `epoch_required` are never answered on Node: it keeps no
+   *   coordinator epoch and hands none out, so a client has none to name.
    */
   commitCas(
     artifactId: string,

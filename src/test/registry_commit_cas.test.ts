@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CoherenceError } from "../coherence_error.js";
-import { ArtifactRegistry } from "../registry.js";
+import { ArtifactRegistry, type CasConflictReason } from "../registry.js";
 import { MESIState } from "../states.js";
 
 function makeRegistry(): { registry: ArtifactRegistry; cleanup: () => void } {
@@ -67,6 +67,17 @@ test("commitCas WIN invalidates SHARED peers and queues them no notice", () => {
   } finally {
     cleanup();
   }
+});
+
+test("a conflict's reasons are these four words", () => {
+  // The type decides the keys: a word it lacks, or one missing here, does not compile.
+  const reasons: Record<CasConflictReason, true> = {
+    version_mismatch: true,
+    other_holder: true,
+    epoch_stale: true,
+    epoch_required: true,
+  };
+  assert.deepEqual(Object.keys(reasons), ["version_mismatch", "other_holder", "epoch_stale", "epoch_required"]);
 });
 
 test("commitCas version_mismatch: expected < current → conflict, NO mutation", () => {

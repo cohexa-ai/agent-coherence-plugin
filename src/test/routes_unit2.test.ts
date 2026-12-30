@@ -13,7 +13,7 @@ import type { AddressInfo } from "node:net";
 import { ArtifactRegistry } from "../registry.js";
 import { DEFAULT_TRACKED_PATTERNS, PolicyRef } from "../policy.js";
 import { SessionRegistry } from "../sessions.js";
-import { createServer } from "../server.js";
+import { BIND_HOST, createServer } from "../server.js";
 
 const SECRET = "s".repeat(32);
 const SID_A = "44444444-4444-4444-8444-444444444444";
@@ -172,6 +172,28 @@ test("post-edit-cas: WIN → {ok:true, version}; loser → version_mismatch body
   } finally {
     await cleanup();
   }
+});
+
+test("post-edit-cas: a commit that names a coordinator epoch is answered as one that names none", async () => {
+  const answers: unknown[] = [];
+  for (const named of [{}, { epoch_token: "5" }, { epoch_token: 5 }]) {
+    const { registry, post, cleanup } = await makeServer();
+    try {
+      registry.resolveOrRegisterArtifact("CLAUDE.md", HASH_1);
+      const commit = { path: "CLAUDE.md", content_hash: HASH_2, expected_version: 1, ...named };
+      const win = await post("/hooks/post-edit-cas", { session_id: SID_A, ...commit });
+      const lose = await post("/hooks/post-edit-cas", { session_id: SID_B, ...commit });
+      answers.push([win, lose]);
+    } finally {
+      await cleanup();
+    }
+  }
+  assert.deepEqual(answers[1], answers[0]);
+  assert.deepEqual(answers[2], answers[0]);
+});
+
+test("BIND_HOST is the loopback address", () => {
+  assert.equal(BIND_HOST, "127.0.0.1");
 });
 
 test("post-edit-cas: validation strings + untracked fast paths", async () => {
